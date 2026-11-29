@@ -15,7 +15,7 @@ Light models draft changes. Heavier models score them. Only a change that clears
 
 Code is sent only to the configured Ollama address. The default is this machine. There is no telemetry.
 
-The repository is in English. Screenshots use a fictional dataset: `example-app`, `demo-service`, `demo:7b`, and `demo:14b`.
+The repository is in English. Screenshots use a fictional dataset: `example-app`, `demo-service`, `demo:7b`, and `demo:14b`. Refresh them when the interface changes.
 
 ## Screenshots
 
@@ -34,6 +34,10 @@ One run at a time. Before a call, choose which files are sent and see the token 
 A proposal shows the diff before it is applied.
 
 ![Proposal](docs/images/proposals.png)
+
+The queue keeps every suggestion until you accept it. The best score is first.
+
+![Queue](docs/images/queue.png)
 
 Prompt refiner. The original and the rewrite sit side by side, with a diff above them.
 
