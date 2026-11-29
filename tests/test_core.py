@@ -1,4 +1,4 @@
-"""Ytimen testit ilman Ollamaa."""
+"""Core tests without a running Ollama."""
 
 from __future__ import annotations
 
@@ -7,11 +7,15 @@ import json
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from localrefine.analyzer import (
     ProjectEmpty,
+    ProjectError,
+    SourceFile,
     extract_json,
+    generate_proposals,
     scan_project,
     select_files,
 )
@@ -329,12 +333,12 @@ class PatchTests(unittest.TestCase):
             _git(root, "config", "user.name", "Test")
             _git(root, "add", "maths.py")
             _git(root, "commit", "-m", "start")
-            target.write_text("def add(a, b):\n    return a - b  # oma\n", encoding="utf-8")
+            target.write_text("def add(a, b):\n    return a - b  # dirty\n", encoding="utf-8")
             diff = "--- a/maths.py\n+++ b/maths.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
             proposal = Proposal("p2", "m", "x", "", "", "low", "maths.py", diff, score=0.9)
             with self.assertRaises(PatchError):
                 accept_proposal(root, proposal, set())
-            self.assertIn("oma", target.read_text(encoding="utf-8"))
+            self.assertIn("dirty", target.read_text(encoding="utf-8"))
 
 
 class PipelineTests(unittest.TestCase):
@@ -346,7 +350,7 @@ class PipelineTests(unittest.TestCase):
             client = ScriptedClient(
                 [
                     _proposal_json("Good fix"),
-                    _proposal_json("Vaarallinen"),
+                    _proposal_json("Unsafe change"),
                     _eval_json(9, 9, 9, 8),
                     _eval_json(9, 1, 9, 9),
                 ]
@@ -432,11 +436,66 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(stat.generations, 1)
             store.close()
 
+    def test_a_markdown_diff_is_recovered_and_an_empty_list_is_not_a_failure(self) -> None:
+        diff = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n"
+        client = ScriptedClient(["not json", f"```\n{diff}\n```"])
+        made = generate_proposals(
+            client,
+            "demo:7b",
+            "Fix the return value.",
+            [SourceFile("app.py", "old\n", "python")],
+            temperature=0.2,
+            num_predict=200,
+            num_ctx=2048,
+            think=False,
+            limit=2,
+        )
+        self.assertEqual(len(made), 1)
+        self.assertEqual(made[0].file, "app.py")
+        self.assertIn("+new", made[0].patch)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("old\n", encoding="utf-8")
+            store = Store(root / "db.sqlite")
+            empty = ScriptedClient(['{"proposals":[]}'], models=["demo:7b"])
+            with self.assertRaises(ProjectError):
+                improve_project(
+                    client=empty,
+                    settings=_settings(root),
+                    store=store,
+                    project=root,
+                    task="Find one small bug.",
+                    models=["demo:7b"],
+                )
+            stat = store.stats_map().get("demo:7b")
+            self.assertTrue(stat is None or stat.samples == 0)
+            store.close()
+
+
+class RetryTests(unittest.TestCase):
+    def test_a_dropped_connection_is_retried(self) -> None:
+        from localrefine.ollama import OllamaClient, OllamaUnavailable
+
+        client = OllamaClient("http://127.0.0.1:11434", timeout_seconds=5)
+        calls = {"n": 0}
+
+        def flaky(*_args, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise OllamaUnavailable("Connection refused")
+            return _timed("pong", wall_seconds=0.1, output_tokens=1, eval_seconds=0.1, tokens_per_second=10)
+
+        client._chat_once = flaky  # type: ignore[method-assign]
+        with mock.patch("localrefine.ollama.time.sleep"):
+            result = client.chat("demo:7b", [{"role": "user", "content": "ping"}])
+        self.assertEqual(result.content, "pong")
+        self.assertEqual(calls["n"], 3)
+
 
 class TimingTests(unittest.TestCase):
     def test_tokens_per_second_come_from_ollama_nanoseconds(self) -> None:
         result = chat_result(
-            "vastaus",
+            "reply",
             {
                 "eval_count": 40,
                 "eval_duration": 2_000_000_000,

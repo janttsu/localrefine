@@ -395,18 +395,24 @@ def generate_proposals(
                 ),
             },
         ]
-        raw = _complete(
-            client,
-            model,
-            repair,
-            role="generate",
-            on_call=on_call,
-            temperature=0.1,
-            num_predict=num_predict,
-            num_ctx=num_ctx,
-            think=think,
-        )
-        payload = extract_json(raw)
+        try:
+            raw = _complete(
+                client,
+                model,
+                repair,
+                role="generate",
+                on_call=on_call,
+                temperature=0.1,
+                num_predict=num_predict,
+                num_ctx=num_ctx,
+                think=think,
+            )
+            payload = extract_json(raw)
+        except ValueError:
+            recovered = proposals_from_diff_text(raw, model, by_rel, limit)
+            if not recovered:
+                raise
+            return recovered
     return parse_proposals(payload, model, by_rel, limit=limit)
 
 
@@ -482,6 +488,37 @@ def build_generation_prompt(task: str, files: list[SourceFile], repo_map: str = 
         parts.append("===== END FILE =====")
         parts.append("")
     return "\n".join(parts)
+
+
+def proposals_from_diff_text(
+    raw: str,
+    model: str,
+    originals: dict[str, str],
+    limit: int,
+) -> list[Proposal]:
+    """Use a unified diff when the model did not return JSON."""
+    chunks = re.findall(r"(?ms)^--- a/\S+.*?(?=^--- a/|\Z)", raw)
+    proposals: list[Proposal] = []
+    for chunk in chunks:
+        patch = chunk.strip()
+        rel = _rel_from_patch(patch)
+        if not patch or not rel or rel not in originals:
+            continue
+        proposals.append(
+            Proposal(
+                id=f"p-{uuid.uuid4().hex[:8]}",
+                model=model,
+                title="Recovered diff",
+                summary="The model returned a diff instead of JSON.",
+                rationale="",
+                risk="medium",
+                file=rel,
+                patch=patch[:200_000],
+            )
+        )
+        if len(proposals) >= limit:
+            break
+    return proposals
 
 
 def parse_proposals(

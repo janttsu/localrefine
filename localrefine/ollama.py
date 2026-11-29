@@ -246,27 +246,27 @@ class OllamaClient:
         num_ctx: int = 0,
         think: bool = False,
     ) -> ChatResult:
-        """One chat reply. A connection error is retried once; a timeout is not."""
-        try:
-            return self._chat_once(
-                model,
-                messages,
-                temperature=temperature,
-                num_predict=num_predict,
-                num_ctx=num_ctx,
-                think=think,
-            )
-        except OllamaUnavailable as exc:
-            if "timeout" in str(exc).lower():
-                raise
-            return self._chat_once(
-                model,
-                messages,
-                temperature=temperature,
-                num_predict=num_predict,
-                num_ctx=num_ctx,
-                think=think,
-            )
+        """One chat reply. A dropped connection is retried; a timeout is not."""
+        delays = (0.0, 0.4, 1.2)
+        last: OllamaUnavailable | None = None
+        for attempt, delay in enumerate(delays):
+            if delay:
+                time.sleep(delay)
+            try:
+                return self._chat_once(
+                    model,
+                    messages,
+                    temperature=temperature,
+                    num_predict=num_predict,
+                    num_ctx=num_ctx,
+                    think=think,
+                )
+            except OllamaUnavailable as exc:
+                last = exc
+                if "timeout" in str(exc).lower() or attempt == len(delays) - 1:
+                    raise
+        assert last is not None
+        raise last
 
     def _chat_once(
         self,

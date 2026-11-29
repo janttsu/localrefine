@@ -158,14 +158,15 @@ def improve_project(
             store.record_outcome(model, FORMAT_FAILURE_SCORE, won=False, generated=1)
             continue
         if not made:
+            # An empty list is a valid "nothing to change", not a broken reply.
             result.warnings.append(f"{model}: no usable proposal")
-            store.record_outcome(model, FORMAT_FAILURE_SCORE, won=False, generated=1)
             continue
         result.proposals.extend(made)
         store.record_outcome(model, None, won=False, generated=1)
 
     if not result.proposals:
-        raise ProjectError("no model produced a proposal. See the warnings.")
+        detail = "; ".join(result.warnings[-3:])
+        raise ProjectError(f"no model produced a proposal. {detail}"[:500])
 
     eval_warnings = cross_evaluate(
         client,
