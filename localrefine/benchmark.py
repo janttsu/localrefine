@@ -285,9 +285,9 @@ def run_benchmark(
 
 
 def behavior_failure(task: BenchTask, patch: str) -> str | None:
-    """Reason the patched fictional file is wrong, or None when it still matches the task.
+    """Reason the patched fictional file is wrong, or None when this patch is not for the task file.
 
-    A diff that targets another path, or that does not apply, is left to the evaluator.
+    A diff that names the task file but does not apply is a failed fix, not a high score.
     Only these built-in files are executed, and only with a tiny set of builtins.
     """
     originals = dict(task.files)
@@ -299,8 +299,8 @@ def behavior_failure(task: BenchTask, patch: str) -> str | None:
         return None
     try:
         updated = apply_hunks(originals[files[0].new_path], files[0].hunks)
-    except PatchError:
-        return None
+    except PatchError as exc:
+        return f"patch does not apply: {exc}"
     checker = _BEHAVIOR_CHECKS.get(task.id)
     if checker is None:
         return None

@@ -469,12 +469,48 @@ class BenchmarkTests(unittest.TestCase):
             "demo:7b",
         )
         self.assertEqual(real_zero.correctness, 0)
+        task = builtin_tasks()[0]
+        original = task.files[0][1]
+        fixed = (
+            "def average(values):\n"
+            "    if not values:\n"
+            "        return 0.0\n"
+            "    total = 0\n"
+            "    for value in values:\n"
+            "        total += value\n"
+            "    return total / len(values)\n"
+        )
+        applied = "".join(
+            difflib.unified_diff(
+                original.splitlines(keepends=True),
+                fixed.splitlines(keepends=True),
+                fromfile="a/stats.py",
+                tofile="b/stats.py",
+            )
+        )
+
+        def wrapped(title: str) -> str:
+            return json.dumps(
+                {
+                    "proposals": [
+                        {
+                            "title": title,
+                            "summary": "small fix",
+                            "rationale": "because",
+                            "risk": "low",
+                            "file": "stats.py",
+                            "patch": applied,
+                        }
+                    ]
+                }
+            )
+
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "db.sqlite")
             client = ScriptedClient(
                 [
-                    _proposal_json("Author", "stats.py"),
-                    _proposal_json("Partner", "stats.py"),
+                    wrapped("Author"),
+                    wrapped("Partner"),
                     _eval_json(0, 0, 0, 0, notes="short note"),
                     _eval_json(8, 9, 8, 8),
                 ]
@@ -522,6 +558,8 @@ class BenchmarkTests(unittest.TestCase):
 
         self.assertIn("original prices", behavior_failure(task, as_diff(wrong)) or "")
         self.assertIsNone(behavior_failure(task, as_diff(correct)))
+        broken = "--- a/price.py\n+++ b/price.py\n@@ -1 +1 @@\n- missing\n+ return count * 5\n"
+        self.assertIn("does not apply", behavior_failure(task, broken) or "")
         sql = next(item for item in builtin_tasks() if item.id == "sql-injection")
         sql_old = sql.files[0][1]
         bare = 'def fetch_user(db, name):\n    return db.execute("SELECT * FROM users WHERE name = ?", name)\n'

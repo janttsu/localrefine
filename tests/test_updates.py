@@ -239,7 +239,7 @@ class OfferScreenTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(client.reads, 2)
                 self.assertIn("32b", str(row[1]))
                 self.assertEqual(row[2], "18.6")
-                self.assertEqual(row[3], "0.80")
+                self.assertEqual(str(row[3]), "0.80")
                 activity = store.recent_activity(1)[0]
                 self.assertEqual(activity[1], "update")
                 self.assertEqual(activity[2], "demo:32b")
@@ -278,7 +278,7 @@ class OfferScreenTests(unittest.IsolatedAsyncioTestCase):
                             break
                 self.assertEqual(client.pulled, [])
                 self.assertGreater(client.reads, reads)
-                self.assertEqual(row[3], "0.70")
+                self.assertEqual(str(row[3]), "0.70")
                 self.assertEqual(store.recent_activity(1)[0][5], "demo:14b → demo:32b")
                 store.close()
         finally:
