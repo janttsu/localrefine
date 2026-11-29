@@ -442,6 +442,7 @@ class PipelineTests(unittest.TestCase):
                 [_proposal_json("Kept"), _eval_json(8, 8, 8, 8)],
                 ["model-a", "model-b"],
             )
+            seen: list[str] = []
             result = improve_project(
                 client=client,
                 settings=_settings(root),
@@ -449,11 +450,13 @@ class PipelineTests(unittest.TestCase):
                 project=root,
                 task="fix the sum",
                 models=["model-a", "model-b"],
+                progress=lambda message, step=None, total=None: seen.append(message),
             )
             self.assertEqual(client.calls[0], "model-a")
             self.assertIn("model-b", client.calls)
             self.assertEqual([item.model for item in result.proposals], ["model-b"])
             self.assertTrue(any("timeout" in warning for warning in result.warnings))
+            self.assertTrue(any("Continuing with the next model" in message for message in seen))
             store.close()
 
     def test_a_dead_service_skips_the_remaining_models(self) -> None:

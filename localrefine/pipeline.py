@@ -152,19 +152,25 @@ def improve_project(
         except OllamaUnavailable as exc:
             store.record_outcome(model, FORMAT_FAILURE_SCORE, won=False, generated=1)
             if service_down(exc):
-                result.warnings.append(
-                    f"{model}: {exc}. Generation for the remaining models was skipped."
-                )
+                message = f"{model}: {exc}. Generation for the remaining models was skipped."
+                result.warnings.append(message)
+                progress(message)
                 break
-            result.warnings.append(f"{model}: {exc}")
+            message = f"{model}: {exc}"
+            result.warnings.append(message)
+            progress(f"{message}. Continuing with the next model.")
             continue
         except (OllamaError, ValueError, ProjectError) as exc:
-            result.warnings.append(f"{model}: {exc}")
+            message = f"{model}: {exc}"
+            result.warnings.append(message)
+            progress(f"{message}. Continuing with the next model.")
             store.record_outcome(model, FORMAT_FAILURE_SCORE, won=False, generated=1)
             continue
         if not made:
             # An empty list is a valid "nothing to change", not a broken reply.
-            result.warnings.append(f"{model}: no usable proposal")
+            message = f"{model}: no usable proposal"
+            result.warnings.append(message)
+            progress(message)
             continue
         result.proposals.extend(made)
         store.record_outcome(model, None, won=False, generated=1)

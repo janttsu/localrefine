@@ -88,7 +88,7 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                         "etsi bugit",
                         [weak, strong],
                         ["coder-small", "coder-large"],
-                        [],
+                        ["demo:7b timed out", "demo:14b returned no diff"],
                         0.65,
                     )
                 )
@@ -99,6 +99,9 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(proposals.row_count, 1)
                 lead = str(screen.query_one("#lead").content)
                 self.assertIn("etsi bugit", lead)
+                notes = str(screen.query_one("#run-notes").content)
+                self.assertIn("demo:7b timed out", notes)
+                self.assertIn("demo:14b returned no diff", notes)
                 pilot.app.push_screen(RefineStartScreen())
                 await pilot.pause()
                 self.assertIsNotNone(pilot.app.screen.query_one("#draft"))

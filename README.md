@@ -123,7 +123,7 @@ Only one model run is active at a time.
 ### Code flow
 
 1. Explore reads a map of files and symbols and asks one light model for a note. It does not edit files.
-2. Suggest lets light models draft unified diffs. Heavy models score them. A row shows the score and the reason. The default threshold is 0.65. A timeout on one model does not stop the others. If Ollama itself stops responding, the remaining models are skipped and proposals already received are kept.
+2. Suggest lets light models draft unified diffs. Heavy models score them. A row shows the score and the reason. The default threshold is 0.65. A timeout on one model does not stop the others. The log names that model before the next one starts, and the proposal screen keeps every note. If Ollama itself stops responding, the remaining models are skipped and proposals already received are kept.
 3. Apply shows the diff, writes it, runs the project tests, and commits a success on `localrefine/…`. A failed test is sent back to the model at most `max_test_attempts` times. If the tests still fail, the tree is restored and nothing is committed.
 4. Undo runs `git revert` on that commit. The tool does not push it.
 5. History, separate from git, can restore the file text from before the LocalRefine edit.

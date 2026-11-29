@@ -73,6 +73,7 @@ Static.error { color: #ffb4a8; height: auto; }
 #section-body { height: 4; }
 #slugs { height: 1fr; }
 #meta { height: auto; max-height: 8; }
+#run-notes { height: auto; max-height: 4; color: #e0a45a; }
 #map { height: 10; }
 #templates { height: 1fr; }
 RefineCompareScreen Horizontal { height: 1fr; }
@@ -588,6 +589,7 @@ class ProposalScreen(Screen):
     def compose(self) -> ComposeResult:
         yield from shell_top()
         yield Static("", id="lead", classes="muted")
+        yield Static("", id="run-notes")
         yield DataTable(id="proposals", cursor_type="row", zebra_stripes=True)
         yield Static("", id="meta")
         with Horizontal(classes="actions"):
@@ -799,8 +801,13 @@ class ProposalScreen(Screen):
             f"Task: {self.task_text}  ·  threshold {self.min_score:.2f}  ·  "
             f"shown {len(visible)}, hidden {hidden}"
         )
+        notes = self.query_one("#run-notes", Static)
         if self.warnings:
-            lead += "  ·  " + self.warnings[0]
+            notes.update("\n".join(self.warnings))
+            notes.display = True
+        else:
+            notes.update("")
+            notes.display = False
         self.query_one("#lead", Static).update(lead)
         table = self.query_one("#proposals", DataTable)
         table.clear()

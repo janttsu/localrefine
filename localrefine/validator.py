@@ -82,14 +82,20 @@ def cross_evaluate(
                 )
             except OllamaUnavailable as exc:
                 # A timeout is one model. A dead service stops the rest; scores already received stay.
-                warnings.append(f"{evaluator} did not evaluate proposal {proposal.id}: {exc}")
+                message = f"{evaluator} did not evaluate proposal {proposal.id}: {exc}"
+                warnings.append(message)
                 if service_down(exc):
-                    warnings.append(f"Ollama stopped evaluation: {exc}")
+                    stopped = f"Ollama stopped evaluation: {exc}"
+                    warnings.append(stopped)
+                    progress(stopped)
                     aborted = True
                     break
+                progress(f"{message}. Continuing with the next model.")
                 continue
             except (OllamaError, ValueError) as exc:
-                warnings.append(f"{evaluator} did not evaluate proposal {proposal.id}: {exc}")
+                message = f"{evaluator} did not evaluate proposal {proposal.id}: {exc}"
+                warnings.append(message)
+                progress(f"{message}. Continuing with the next model.")
                 continue
             proposal.evaluations.append(evaluation)
     for proposal in proposals:

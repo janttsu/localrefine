@@ -213,7 +213,9 @@ def run_benchmark(
             except OllamaUnavailable as exc:
                 if service_down(exc):
                     raise
-                report.warnings.append(f"{task.id} / {model}: {exc}")
+                message = f"{task.id} / {model}: {exc}"
+                report.warnings.append(message)
+                progress(f"{message}. Continuing with the next model.")
                 store.record_outcome(
                     model,
                     FORMAT_FAILURE_SCORE,
