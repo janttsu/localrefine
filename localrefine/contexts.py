@@ -55,11 +55,11 @@ def family_name(name: str) -> str:
     return f"{base}:{trimmed}" if trimmed else base
 
 
-def recommend(rows: list[ContextRow]) -> str:
-    """One sentence: the largest context whose score still matches the best."""
+def chosen_row(rows: list[ContextRow]) -> ContextRow | None:
+    """The window to use, or None when nothing finished."""
     finished = [row for row in rows if row.ok and row.score is not None]
     if not finished:
-        return "No context size finished."
+        return None
     best = max(finished, key=lambda row: (row.score or 0, row.context_tokens))
     useful = [row for row in finished if (row.score or 0) >= (best.score or 0) - 0.05]
     pick = max(useful, key=lambda row: (row.context_tokens, row.score or 0))
@@ -72,6 +72,14 @@ def recommend(rows: list[ContextRow]) -> str:
     ]
     if faster:
         pick = max(faster, key=lambda row: (row.score or 0, -row.context_tokens))
+    return pick
+
+
+def recommend(rows: list[ContextRow]) -> str:
+    """One sentence: the largest context whose score still matches the best."""
+    pick = chosen_row(rows)
+    if pick is None or pick.score is None:
+        return "No context size finished."
     window = pick.context_tokens // 1024
     return (
         f"Use {pick.model} ({window}k). "

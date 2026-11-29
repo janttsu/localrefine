@@ -146,7 +146,7 @@ Accept, reject, or edit a row in the TUI. A code suggestion is written and commi
 
 ### Context size
 
-Tags such as `demo:14b-32k` and `demo:14b-128k` are the same model with different context windows. `localrefine contexts --models demo:14b-32k demo:14b-128k --reviewer demo:32b` runs one fictional task at each window and keeps the result. A finished row is skipped on the next run, so a long comparison can be stopped and continued. The Results screen lists every window and names the one to use: the largest context whose score stays within 0.05 of the best, unless a smaller window is much faster at the same score.
+Tags such as `demo:14b-32k` and `demo:14b-128k` are the same model with different context windows. `localrefine contexts --models demo:14b-32k demo:14b-128k --reviewer demo:32b` runs one fictional task at each window and keeps the result. A finished row is skipped on the next run, so a long comparison can be stopped and continued. The Results screen lists every window, marks the chosen row as use, and names it: the largest context whose score stays within 0.05 of the best, unless a smaller window is much faster at the same score.
 
 ### Advisors
 

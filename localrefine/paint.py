@@ -31,8 +31,10 @@ def role_mark(role: str) -> Text:
     return Text(role or "—", style="#b3a89a")
 
 
-def result_mark(ok: bool) -> Text:
-    """A finished context row is green. A failed one is red."""
+def result_mark(ok: bool, *, chosen: bool = False) -> Text:
+    """A finished context row is green. The chosen window says use. A failed one is red."""
+    if chosen and ok:
+        return Text("use", style="#b6e3a8")
     if ok:
         return Text("finished", style="#b6e3a8")
     return Text("failed", style="#ffb4a8")

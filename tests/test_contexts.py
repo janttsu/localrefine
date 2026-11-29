@@ -12,6 +12,7 @@ os.environ.setdefault("LOCALREFINE_NO_UPDATES", "1")
 
 from localrefine.contexts import (
     ContextRow,
+    chosen_row,
     context_summaries,
     context_tokens,
     family_members,
@@ -41,6 +42,10 @@ class ContextMathTests(unittest.TestCase):
         fast = ContextRow("demo:14b", "demo:14b-8k", 8192, True, 0.90, 40, 8)
         slow = ContextRow("demo:14b", "demo:14b-128k", 131072, True, 0.89, 10, 40)
         self.assertIn("demo:14b-8k", recommend([fast, slow]))
+        self.assertEqual(chosen_row([fast, slow]), fast)
+        self.assertEqual(chosen_row([small, large]), large)
+        self.assertIsNone(chosen_row([]))
+        self.assertEqual(str(result_mark(True, chosen=True)), "use")
         failed = ContextRow("demo:14b", "demo:14b-128k", 131072, False, None, 0, 0)
         self.assertIn("8k", recommend([fast, failed]))
         mark = score_mark(0.91)

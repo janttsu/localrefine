@@ -996,7 +996,7 @@ class BenchScreen(Screen):
     def _load_contexts(self) -> None:
         from rich.text import Text
 
-        from localrefine.contexts import ContextRow, context_summaries
+        from localrefine.contexts import ContextRow, chosen_row, context_summaries
         from localrefine.paint import result_mark, score_mark
 
         rows = [
@@ -1011,16 +1011,21 @@ class BenchScreen(Screen):
             )
             for family, model, tokens, ok, score, tok_s, seconds in self.forge.store.context_rows()
         ]
+        by_family: dict[str, list[ContextRow]] = {}
+        for row in rows:
+            by_family.setdefault(row.family, []).append(row)
+        picks = {pick.model for members in by_family.values() if (pick := chosen_row(members)) is not None}
         table = self.query_one("#contexttable", DataTable)
         table.clear()
         for row in rows:
+            chosen = row.model in picks
             table.add_row(
                 row.family,
                 f"{row.context_tokens // 1024}k",
-                row.model,
+                Text(row.model, style="#b6e3a8") if chosen else row.model,
                 score_mark(row.score) if row.ok else score_mark(None),
                 f"{row.tok_s:.0f}" if row.tok_s else "—",
-                result_mark(row.ok),
+                result_mark(row.ok, chosen=chosen),
             )
         note = Text()
         lines = context_summaries(rows)
