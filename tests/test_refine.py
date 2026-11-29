@@ -101,6 +101,41 @@ class RefineTests(unittest.TestCase):
             self.assertEqual(saved[0][1], "Kahvila")
             store.close()
 
+    def test_a_hand_picked_model_need_not_be_in_the_config(self) -> None:
+        original = "Name one fictional lighthouse."
+        draft = json.dumps(
+            {"prompt": "Name one fictional lighthouse. Reply with the name only.", "changes": "shorter"}
+        )
+        review = json.dumps(
+            {"clarity": 8, "precision": 8, "structure": 7, "focus": 8, "notes": "the request is clear"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            client = Scripted([draft, review], ["light-a", "heavy-a", "demo:7b"])
+            result = refine_prompt(
+                client=client,
+                settings=_settings(),
+                store=store,
+                original=original,
+                light="demo:7b",
+                heavy="heavy-a",
+            )
+            self.assertEqual(client.seen, ["demo:7b", "heavy-a"])
+            self.assertEqual(result.light_model, "demo:7b")
+            missing = Scripted([], ["light-a", "heavy-a"])
+            with self.assertRaises(ValueError) as caught:
+                refine_prompt(
+                    client=missing,
+                    settings=_settings(),
+                    store=store,
+                    original=original,
+                    light="demo:14b",
+                    heavy="heavy-a",
+                )
+            self.assertIn("not installed", str(caught.exception))
+            self.assertEqual(missing.seen, [])
+            store.close()
+
     def test_external_send_requires_configuration(self) -> None:
         with self.assertRaises(ValueError):
             send_external("", "remote-model", "test-key", "Hello")

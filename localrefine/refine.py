@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from localrefine.analyzer import extract_json
 from localrefine.config import Settings
-from localrefine.ollama import ChatClient, OllamaError
+from localrefine.ollama import ChatClient, OllamaError, is_embedding_model
 from localrefine.pipeline import CancelToken, plan_roles, resolve_models
 from localrefine.repomap import context_tokens
 from localrefine.store import ModelStat, Store
@@ -117,7 +117,8 @@ def refine_prompt(
         review_favorite=None if explicit else store.get_model_role("refine-heavy"),
         advisor_values=None if explicit else _advisor_choice(store, "prompt"),
     )
-    installed = set(available)
+    # The config list is only the automatic set. A hand-picked tag is valid when it is installed.
+    installed = {name for name in client.list_models() if name and not is_embedding_model(name)}
     manual_light = bool((light or "").strip())
     manual_heavy = bool((heavy or "").strip())
     if not manual_light:

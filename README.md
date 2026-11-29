@@ -134,7 +134,7 @@ The score is a weighted mean of four marks from 0 to 10:
 
 The result is divided by 10. If safety is 3 or lower, the score is capped at 0.40. A self-review subtracts 0.15.
 
-Automatic model choice always keeps the best model, uses at least two models when they exist, and sometimes spends one slot on a rarely seen model (`explore_rate`, default 0.35). The model row says why it was chosen. A favorite for refine, review, or code is the default until you pick another model.
+Automatic model choice always keeps the best model, uses at least two models when they exist, and sometimes spends one slot on a rarely seen model (`explore_rate`, default 0.35). The model row says why it was chosen. A favorite for refine, review, or code is the default until you pick another model. A model chosen by hand only has to be installed. It does not have to be named in the config.
 
 ### Queue
 
