@@ -10,8 +10,8 @@ from pathlib import Path
 os.environ.setdefault("LOCALREFINE_NO_MACHINE", "1")
 os.environ.setdefault("LOCALREFINE_NO_UPDATES", "1")
 
-from localrefine.contexts import ContextRow, context_tokens, family_name, recommend
-from localrefine.paint import score_mark
+from localrefine.contexts import ContextRow, context_summaries, context_tokens, family_name, recommend
+from localrefine.paint import result_mark, score_mark, status_mark
 from localrefine.store import Store
 
 
@@ -34,6 +34,17 @@ class ContextMathTests(unittest.TestCase):
         mark = score_mark(0.91)
         self.assertEqual(str(mark), "0.91")
         self.assertIn("b6e3a8", mark.style)
+        self.assertEqual(str(result_mark(True)), "finished")
+        self.assertIn("b6e3a8", result_mark(True).style)
+        self.assertEqual(str(result_mark(False)), "failed")
+        self.assertIn("ffb4a8", result_mark(False).style)
+        self.assertIn("b6e3a8", status_mark("accepted").style)
+        self.assertIn("ffb4a8", status_mark("rejected").style)
+        other = ContextRow("demo:7b", "demo:7b-32k", 32768, False, None, 0, 0)
+        lines = context_summaries([fast, failed, other])
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("Use demo:14b-8k"))
+        self.assertEqual(lines[1], "No context size finished.")
 
     def test_a_finished_context_is_not_repeated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

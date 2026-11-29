@@ -87,7 +87,7 @@ HandoverPreview TextArea { height: 1fr; }
 #nav Button { margin: 0 1 0 0; min-width: 12; }
 #nav Button.-active { background: #e0a45a; color: #1c1208; }
 #contexttable { height: 6; }
-#contextnote { height: auto; color: #b6e3a8; }
+#contextnote { height: auto; }
 #machine { height: auto; max-height: 4; color: #d9c7a3; padding: 0 1; }
 #doctor { height: 1fr; }
 #doctor-summary { height: auto; padding: 0 1; }
@@ -804,11 +804,11 @@ class ProposalScreen(Screen):
         self.query_one("#lead", Static).update(lead)
         table = self.query_one("#proposals", DataTable)
         table.clear()
-        from localrefine.paint import score_mark
+        from localrefine.paint import score_mark, status_mark
 
         for item in visible:
             score = score_mark(item.score) if item.score is not None else "–"
-            table.add_row(score, item.model, _status(item.status), item.file, item.title, key=item.id)
+            table.add_row(score, item.model, status_mark(item.status), item.file, item.title, key=item.id)
         self._render_current()
 
     def _render_current(self) -> None:
@@ -965,7 +965,7 @@ class BenchScreen(Screen):
                 _when(point.created_at),
                 point.kind,
                 point.model,
-                _num(point.score, digits=2),
+                score_mark(point.score),
                 f"{point.generate_seconds:.1f}",
                 f"{point.evaluate_seconds:.1f}",
                 f"{point.tokens_per_second:.0f}" if point.tokens_per_second else "–",
@@ -974,12 +974,11 @@ class BenchScreen(Screen):
         refine_board = self.query_one("#refineboard", DataTable)
         refine_board.clear()
         for row in store.refine_history(limit=12):
-            score = f"{row['score']:.2f}" if row["score"] is not None else "–"
             refine_board.add_row(
                 _when(str(row["created_at"])),
                 str(row["light_model"]),
                 str(row["heavy_model"]),
-                score,
+                score_mark(row["score"]),
                 f"{row['generate_seconds']:.1f}",
                 f"{row['evaluate_seconds']:.1f}",
                 str(row["choice"]),
@@ -987,8 +986,7 @@ class BenchScreen(Screen):
         activity = self.query_one("#activity", DataTable)
         activity.clear()
         for when, action, model, seconds, score, detail in store.recent_activity():
-            shown = f"{score:.2f}" if score is not None else "—"
-            activity.add_row(_when(when), action, model or "—", f"{seconds:.1f}", shown, detail)
+            activity.add_row(_when(when), action, model or "—", f"{seconds:.1f}", score_mark(score), detail)
         results = self.query_one("#results", DataTable)
         results.clear()
         for row in store.latest_benchmark_rows():
@@ -996,8 +994,10 @@ class BenchScreen(Screen):
         self._load_contexts()
 
     def _load_contexts(self) -> None:
-        from localrefine.contexts import ContextRow, format_context_table, recommend
-        from localrefine.paint import score_mark
+        from rich.text import Text
+
+        from localrefine.contexts import ContextRow, context_summaries
+        from localrefine.paint import result_mark, score_mark
 
         rows = [
             ContextRow(
@@ -1018,20 +1018,21 @@ class BenchScreen(Screen):
                 row.family,
                 f"{row.context_tokens // 1024}k",
                 row.model,
-                score_mark(row.score) if row.ok else "—",
+                score_mark(row.score) if row.ok else score_mark(None),
                 f"{row.tok_s:.0f}" if row.tok_s else "—",
-                "finished" if row.ok else "failed",
+                result_mark(row.ok),
             )
-        notes = []
-        by_family: dict[str, list] = {}
-        for row in rows:
-            by_family.setdefault(row.family, []).append(row)
-        for family in sorted(by_family):
-            notes.append(recommend(by_family[family]))
-        shown = format_context_table(rows)
-        self.query_one("#contextnote", Static).update(notes[0] if notes else "No context comparison yet. Run localrefine contexts.")
-        if shown and not notes:
-            self.query_one("#contextnote", Static).update(shown[0])
+        note = Text()
+        lines = context_summaries(rows)
+        if not lines:
+            note.append("No context comparison yet. Run localrefine contexts.", style="#b3a89a")
+        else:
+            for index, line in enumerate(lines):
+                if index:
+                    note.append("\n")
+                style = "#ffb4a8" if line.startswith("No context") else "#b6e3a8"
+                note.append(line, style=style)
+        self.query_one("#contextnote", Static).update(note)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "run":
@@ -1252,16 +1253,27 @@ class ModelsScreen(Screen):
         card = self._card(str(event.row_key.value))
         if card is None:
             return
+        from rich.text import Text
+
+        from localrefine.paint import role_mark, score_mark
+
         bias = min(1.0, max(0.0, self.forge.settings.speed_bias))
         speed = int(round(bias * 100))
-        score = f"score {card.score:.2f}" if card.score else "no score yet"
         rate = f"{card.speed:.0f} tok/s" if card.speed else "speed unknown"
         advisor = self._advisor_note(card.name)
-        self.query_one("#modeldetail", Static).update(
-            f"Why this model? {card.name} · {card.role or 'model'} · {score} · {rate} · "
-            f"quality {100 - speed}% / speed {speed}%"
-            + (f" · {advisor}" if advisor else "")
-        )
+        line = Text()
+        line.append(f"Why this model? {card.name} · ")
+        line.append_text(role_mark(card.role or "model"))
+        line.append(" · ")
+        if card.score:
+            line.append("score ")
+            line.append_text(score_mark(card.score))
+        else:
+            line.append("no score yet", style="#b3a89a")
+        line.append(f" · {rate} · quality {100 - speed}% / speed {speed}%")
+        if advisor:
+            line.append(f" · {advisor}")
+        self.query_one("#modeldetail", Static).update(line)
         name = str(event.row_key.value)
         if self._pending_pop_name and name != self._pending_pop_name:
             self._pending_pop_name = ""

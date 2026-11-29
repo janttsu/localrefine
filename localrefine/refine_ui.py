@@ -203,11 +203,12 @@ class RefineCompareScreen(Screen):
         table = self.query_one("#versions", DataTable)
         table.clear()
         self._version_text: dict[str, str] = {}
+        from localrefine.paint import score_mark
+
         for version, body, score, model in self.app.store.prompt_versions(self.result.original):  # type: ignore[attr-defined]
-            shown = f"{score:.2f}" if score is not None else "—"
             key = str(version)
             self._version_text[key] = body
-            table.add_row(f"v{version}", shown, model, key=key)
+            table.add_row(f"v{version}", score_mark(score), model, key=key)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.data_table.id == "versions":
@@ -232,14 +233,19 @@ class RefineCompareScreen(Screen):
         self.notify(f"Restored v{key}")
 
     def compose(self) -> ComposeResult:
-        score = f"{self.result.score:.2f}" if self.result.score is not None else "–"
-        yield from shell_top()
-        yield Static(
-            f"Light {self.result.light_model} · heavy {self.result.heavy_model} · "
-            f"score {score} · generation {self.result.generate_seconds:.1f} s · "
-            f"evaluation {self.result.evaluate_seconds:.1f} s",
-            classes="muted",
+        from rich.text import Text
+
+        from localrefine.paint import score_mark
+
+        line = Text(style="#b3a89a")
+        line.append(f"Light {self.result.light_model} · heavy {self.result.heavy_model} · score ")
+        line.append_text(score_mark(self.result.score))
+        line.append(
+            f" · generation {self.result.generate_seconds:.1f} s · "
+            f"evaluation {self.result.evaluate_seconds:.1f} s"
         )
+        yield from shell_top()
+        yield Static(line)
         yield Static(self.result.notes or self.result.changes or "No rationale.", id="refine-notes")
         yield RichLog(id="diffview", wrap=True, markup=False)
         versions = DataTable(id="versions", cursor_type="row", zebra_stripes=True)

@@ -29,3 +29,28 @@ def role_mark(role: str) -> Text:
     if role == "heavy":
         return Text("heavy", style="#e0a45a")
     return Text(role or "—", style="#b3a89a")
+
+
+def result_mark(ok: bool) -> Text:
+    """A finished context row is green. A failed one is red."""
+    if ok:
+        return Text("finished", style="#b6e3a8")
+    return Text("failed", style="#ffb4a8")
+
+
+def status_mark(value: str) -> Text:
+    """Accepted is green, rejected is red, and a pending row stays amber."""
+    styles = {
+        "accepted": "#b6e3a8",
+        "rejected": "#ffb4a8",
+        "pending": "#e0a45a",
+        "edited": "#9ecbff",
+    }
+    labels = {
+        "pending": "pending",
+        "accepted": "accepted",
+        "rejected": "rejected",
+        "edited": "edited",
+    }
+    label = labels.get(value, value or "—")
+    return Text(label, style=styles.get(value, "#b3a89a"))

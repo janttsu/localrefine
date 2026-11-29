@@ -72,6 +72,14 @@ def recommend(rows: list[ContextRow]) -> str:
     )
 
 
+def context_summaries(rows: list[ContextRow]) -> list[str]:
+    """One recommendation per family, in name order."""
+    by_family: dict[str, list[ContextRow]] = {}
+    for row in rows:
+        by_family.setdefault(row.family, []).append(row)
+    return [recommend(by_family[family]) for family in sorted(by_family)]
+
+
 def format_context_table(rows: list[ContextRow]) -> list[str]:
     """One line per family, best recommendation last."""
     by_family: dict[str, list[ContextRow]] = {}
