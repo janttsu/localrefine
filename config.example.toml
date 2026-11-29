@@ -1,46 +1,76 @@
-# LocalRefine. Kopioi tiedosto joko tähän:
+# LocalRefine. Copy this file to either:
 #   ~/.config/localrefine/config.toml
-# tai projektin juureen nimellä localrefine.toml.
-# OLLAMA_HOST-ympäristömuuttuja voittaa tämän tiedoston osoitteen.
+# or the project root as localrefine.toml.
+# OLLAMA_HOST overrides the address in this file.
 
 [ollama]
-# Tyhjä base_url = http://127.0.0.1:11434
+# Empty base_url means http://127.0.0.1:11434
 base_url = ""
 timeout_seconds = 600
 temperature = 0.2
-# 0 = älä lähetä num_ctxä. Monen tagin konteksti on leivottu malliin,
-# ja liian suuri arvo voi ajaa pienen näytönohjaimen muistin yli.
-num_ctx = 0
+# Context window in tokens. The tool trims the prompt to this.
+# Lower it when a small GPU cannot load the model.
+num_ctx = 8192
 num_predict = 1024
-# Ajattelu pois: vastaus on JSON ja kutsu pysyy lyhyempänä.
+# Thinking off: replies are JSON and the call stays shorter.
 think = false
 
 [models]
-# Tagien pitää täsmätä `ollama list` -tulokseen. Puuttuvat ohitetaan.
+# Tags must match `ollama list`. Missing tags are skipped.
 light = ["qwen2.5-coder:7b"]
 heavy = ["qwen2.5-coder:14b"]
 
 [run]
-# Automaattivalinta käyttää vähintään kahta mallia, jos ne on asennettu,
-# jotta ristiinarviointi on mahdollinen.
+# Automatic choice uses at least two models when they are installed,
+# so cross-evaluation is possible.
 generators = 2
 explore_rate = 0.35
+# 0 = quality only, 1 = speed only.
+speed_bias = 0.35
 min_score = 0.65
 max_proposals_per_model = 3
 max_files = 40
 max_file_bytes = 40000
 max_total_bytes = 160000
+max_test_attempts = 2
+test_timeout_seconds = 60
 
 [benchmark]
-# Tyhjä lista = light + heavy, enintään max_models kappaletta.
+# Empty list = light + heavy, at most max_models.
 models = []
 max_models = 3
 num_predict = 800
 
 [storage]
-# Tyhjä = ~/.local/share/localrefine/localrefine.sqlite
+# Empty = ~/.local/share/localrefine/localrefine.sqlite
 db_path = ""
 
 [projects]
 roots = ["~"]
 known = ["example-app", "demo-service", "test-project"]
+
+[refine]
+# An empty address keeps external sending off.
+# The key is read only from LOCALREFINE_EXTERNAL_API_KEY.
+external_base_url = ""
+external_model = ""
+
+[memory]
+# Keep the model in VRAM first, then in RAM.
+# Other processes may be swapped. false turns locking off.
+mlock = true
+
+[notify]
+# Empty topic = no ntfy messages. A topic is a name or https://host/topic.
+# The topic is a secret. LOCALREFINE_NTFY_TOPIC overrides this file.
+# Optional LOCALREFINE_NTFY_TOKEN when the topic is protected.
+ntfy_topic = ""
+# true sends to Pushover. Keys come only from the environment:
+# LOCALREFINE_PUSHOVER_USER and LOCALREFINE_PUSHOVER_TOKEN
+pushover = false
+# Seconds between routine messages. 0 sends every step.
+min_interval = 8
+
+[handover]
+# Empty = handover writes nowhere. LOCALREFINE_HANDOVER_REPO overrides this.
+repo = ""

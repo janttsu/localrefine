@@ -1,7 +1,7 @@
-"""LocalRefine: paikallinen TUI koodin parantamiseen omilla kielimalleilla.
+"""LocalRefine: a local TUI for improving code with your own language models.
 
-Koodia ei lähetetä muualle kuin konfiguroituun Ollama-osoitteeseen.
-Oletusosoite on tämä kone (localhost).
+Code is not sent anywhere except the configured Ollama address.
+The default address is this machine (localhost).
 """
 
 __version__ = "0.1.0"

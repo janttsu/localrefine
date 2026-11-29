@@ -1,4 +1,4 @@
-"""Käynnistys: python -m localrefine"""
+"""Startup: python -m localrefine"""
 
 from localrefine.main import main
 

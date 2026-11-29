@@ -1,14 +1,14 @@
-"""Asetukset: config.toml, .env ja ympäristömuuttujat.
+"""Settings: config.toml, .env, and environment variables.
 
-Latausjärjestys, myöhempi voittaa aiemman:
-1. sisäänrakennetut oletukset
+Load order, later wins over earlier:
+1. built-in defaults
 2. ~/.config/localrefine/config.toml
 3. ./localrefine.toml
 4. $LOCALREFINE_CONFIG
-5. $OLLAMA_HOST (myös .env-tiedostosta)
+5. $OLLAMA_HOST (also from the .env file)
 
-Tyhjä ollama.base_url tarkoittaa osoitetta http://127.0.0.1:11434.
-OLLAMA_HOST voittaa tiedoston.
+An empty ollama.base_url means the address http://127.0.0.1:11434.
+OLLAMA_HOST overrides the file.
 """
 
 from __future__ import annotations
@@ -25,62 +25,92 @@ DEFAULT_KNOWN = ["example-app", "demo-service", "test-project"]
 
 
 def default_config_text() -> str:
-    """Pohja, jonka `localrefine init` kirjoittaa."""
+    """Template that `localrefine init` writes."""
     light = ", ".join(f'"{name}"' for name in DEFAULT_LIGHT)
     heavy = ", ".join(f'"{name}"' for name in DEFAULT_HEAVY)
     known = ", ".join(f'"{name}"' for name in DEFAULT_KNOWN)
-    return f"""# LocalRefine. Kopioi tiedosto joko tähän:
+    return f"""# LocalRefine. Copy this file to either:
 #   ~/.config/localrefine/config.toml
-# tai projektin juureen nimellä localrefine.toml.
-# OLLAMA_HOST-ympäristömuuttuja voittaa tämän tiedoston osoitteen.
+# or the project root as localrefine.toml.
+# OLLAMA_HOST overrides the address in this file.
 
 [ollama]
-# Tyhjä base_url = http://127.0.0.1:11434
+# Empty base_url means http://127.0.0.1:11434
 base_url = ""
 timeout_seconds = 600
 temperature = 0.2
-# 0 = älä lähetä num_ctxä. Monen tagin konteksti on leivottu malliin,
-# ja liian suuri arvo voi ajaa pienen näytönohjaimen muistin yli.
-num_ctx = 0
+# Context window in tokens. The tool trims the prompt to this.
+# Lower it when a small GPU cannot load the model.
+num_ctx = 8192
 num_predict = 1024
-# Ajattelu pois: vastaus on JSON ja kutsu pysyy lyhyempänä.
+# Thinking off: replies are JSON and the call stays shorter.
 think = false
 
 [models]
-# Tagien pitää täsmätä `ollama list` -tulokseen. Puuttuvat ohitetaan.
+# Tags must match `ollama list`. Missing tags are skipped.
 light = [{light}]
 heavy = [{heavy}]
 
 [run]
-# Automaattivalinta käyttää vähintään kahta mallia, jos ne on asennettu,
-# jotta ristiinarviointi on mahdollinen.
+# Automatic choice uses at least two models when they are installed,
+# so cross-evaluation is possible.
 generators = 2
 explore_rate = 0.35
+# 0 = quality only, 1 = speed only.
+speed_bias = 0.35
 min_score = 0.65
 max_proposals_per_model = 3
 max_files = 40
 max_file_bytes = 40000
 max_total_bytes = 160000
+max_test_attempts = 2
+test_timeout_seconds = 60
 
 [benchmark]
-# Tyhjä lista = light + heavy, enintään max_models kappaletta.
+# Empty list = light + heavy, at most max_models.
 models = []
 max_models = 3
 num_predict = 800
 
 [storage]
-# Tyhjä = ~/.local/share/localrefine/localrefine.sqlite
+# Empty = ~/.local/share/localrefine/localrefine.sqlite
 db_path = ""
 
 [projects]
 roots = ["~"]
 known = [{known}]
+
+[refine]
+# An empty address keeps external sending off.
+# The key is read only from LOCALREFINE_EXTERNAL_API_KEY.
+external_base_url = ""
+external_model = ""
+
+[memory]
+# Keep the model in VRAM first, then in RAM.
+# Other processes may be swapped. false turns locking off.
+mlock = true
+
+[notify]
+# Empty topic = no ntfy messages. A topic is a name or https://host/topic.
+# The topic is a secret. LOCALREFINE_NTFY_TOPIC overrides this file.
+# Optional LOCALREFINE_NTFY_TOKEN when the topic is protected.
+ntfy_topic = ""
+# true sends to Pushover. Keys come only from the environment:
+# LOCALREFINE_PUSHOVER_USER and LOCALREFINE_PUSHOVER_TOKEN
+pushover = false
+# Seconds between routine messages. 0 sends every step.
+min_interval = 8
+
+[handover]
+# Empty = handover writes nowhere. LOCALREFINE_HANDOVER_REPO overrides this.
+repo = ""
 """
 
 
 @dataclass
 class Settings:
-    """Ajon asetukset. Polut on jo laajennettu."""
+    """Run settings. Paths are already expanded."""
 
     ollama_base_url: str
     timeout_seconds: float
@@ -92,6 +122,7 @@ class Settings:
     heavy_models: list[str] = field(default_factory=list)
     generators: int = 2
     explore_rate: float = 0.35
+    speed_bias: float = 0.35
     min_score: float = 0.65
     max_proposals_per_model: int = 3
     max_files: int = 40
@@ -104,9 +135,18 @@ class Settings:
     project_roots: list[Path] = field(default_factory=list)
     known_names: list[str] = field(default_factory=list)
     config_path: Path | None = None
+    max_test_attempts: int = 2
+    test_timeout_seconds: float = 60
+    refine_external_base_url: str = ""
+    refine_external_model: str = ""
+    memory_mlock: bool = True
+    notify_ntfy_topic: str = ""
+    notify_pushover: bool = False
+    notify_min_interval: float = 8.0
+    handover_repo: str = ""
 
     def model_names(self) -> list[str]:
-        """Kevyet ensin, sitten raskaat. Duplikaatit poistetaan."""
+        """Light models first, then heavy. Duplicates are removed."""
         seen: set[str] = set()
         ordered: list[str] = []
         for name in [*self.light_models, *self.heavy_models]:
@@ -137,9 +177,9 @@ def load_settings(
     paths: list[Path] | None = None,
     include_env: bool = True,
 ) -> Settings:
-    """Lue asetukset levyiltä ja ympäristöstä.
+    """Read settings from disk and the environment.
 
-    paths korvaa oletushakujärjestyksen (testit antavat väliaikaistiedoston).
+    paths replaces the default search order (tests pass a temporary file).
     """
     data: dict = {}
     used: Path | None = None
@@ -158,6 +198,10 @@ def load_settings(
     bench = data.get("benchmark") or {}
     storage = data.get("storage") or {}
     projects = data.get("projects") or {}
+    refine = data.get("refine") or {}
+    memory = data.get("memory") or {}
+    notify = data.get("notify") or {}
+    handover = data.get("handover") or {}
 
     base = str(ollama.get("base_url") or "").strip()
     env_host = ""
@@ -181,19 +225,45 @@ def load_settings(
 
     min_score = float(run.get("min_score", 0.65))
     if not 0 <= min_score <= 1:
-        raise ValueError("run.min_score pitää olla välillä 0..1")
+        raise ValueError("run.min_score must be between 0 and 1")
+
+    topic = str(notify.get("ntfy_topic") or "").strip()
+    if include_env:
+        topic = (os.environ.get("LOCALREFINE_NTFY_TOPIC") or dotenv.get("LOCALREFINE_NTFY_TOPIC") or topic).strip()
+    pushover = bool(notify.get("pushover", False))
+    if include_env:
+        flag = (os.environ.get("LOCALREFINE_PUSHOVER") or dotenv.get("LOCALREFINE_PUSHOVER") or "").strip().lower()
+        if flag in {"1", "true", "yes"}:
+            pushover = True
+    try:
+        interval = float(notify.get("min_interval", 8))
+    except (TypeError, ValueError):
+        interval = 8.0
+    if interval < 0:
+        interval = 0.0
+    try:
+        speed_bias = float(run.get("speed_bias", 0.35))
+    except (TypeError, ValueError):
+        speed_bias = 0.35
+    speed_bias = min(1.0, max(0.0, speed_bias))
+    handover_repo = str(handover.get("repo") or "").strip()
+    if include_env:
+        handover_repo = (
+            os.environ.get("LOCALREFINE_HANDOVER_REPO") or dotenv.get("LOCALREFINE_HANDOVER_REPO") or handover_repo
+        ).strip()
 
     return Settings(
         ollama_base_url=base,
         timeout_seconds=float(ollama.get("timeout_seconds", 600)),
         temperature=float(ollama.get("temperature", 0.2)),
-        num_ctx=int(ollama.get("num_ctx", 0)),
+        num_ctx=int(ollama.get("num_ctx", 8192)),
         num_predict=int(ollama.get("num_predict", 1024)),
         think=bool(ollama.get("think", False)),
         light_models=[str(m) for m in (models.get("light") or DEFAULT_LIGHT)],
         heavy_models=[str(m) for m in (models.get("heavy") or DEFAULT_HEAVY)],
         generators=max(1, int(run.get("generators", 2))),
         explore_rate=float(run.get("explore_rate", 0.35)),
+        speed_bias=speed_bias,
         min_score=min_score,
         max_proposals_per_model=max(1, int(run.get("max_proposals_per_model", 3))),
         max_files=max(1, int(run.get("max_files", 40))),
@@ -206,39 +276,48 @@ def load_settings(
         project_roots=roots,
         known_names=known,
         config_path=used,
+        max_test_attempts=max(1, int(run.get("max_test_attempts", 2))),
+        test_timeout_seconds=float(run.get("test_timeout_seconds", 60)),
+        refine_external_base_url=str(refine.get("external_base_url") or "").strip(),
+        refine_external_model=str(refine.get("external_model") or "").strip(),
+        memory_mlock=bool(memory.get("mlock", True)),
+        notify_ntfy_topic=topic,
+        notify_pushover=pushover,
+        notify_min_interval=interval,
+        handover_repo=handover_repo,
     )
 
 
 def init_config(path: Path | None = None) -> Path:
-    """Kirjoita oletuskonfiguraatio, jos tiedostoa ei vielä ole."""
+    """Write the default configuration if the file does not exist yet."""
     target = path or (Path.home() / ".config" / "localrefine" / "config.toml")
     target = target.expanduser()
     if target.exists():
-        raise FileExistsError(f"konfiguraatio on jo olemassa: {target}")
+        raise FileExistsError(f"configuration already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(default_config_text(), encoding="utf-8")
     return target
 
 
 def normalize_base_url(value: str) -> str:
-    """Hyväksy sekä http://host:port että host:port."""
+    """Accept both http://host:port and host:port."""
     raw = value.strip().rstrip("/")
     if not raw:
-        raise ValueError("tyhjä Ollama-osoite")
+        raise ValueError("empty Ollama address")
     if "://" not in raw:
         raw = "http://" + raw
     return raw
 
 
 def resolve_base_url(configured: str) -> str:
-    """Palauta annettu osoite tai Ollaman oletus localhost:11434."""
+    """Return the given address or Ollama's default localhost:11434."""
     if configured.strip():
         return normalize_base_url(configured)
     return "http://127.0.0.1:11434"
 
 
 def host_is_loopback(base_url: str) -> bool:
-    """True, jos osoite on tällä koneella. Muuten koodi lähtee verkkoon."""
+    """True if the address is on this machine. Otherwise the code is sent over the network."""
     lowered = base_url.lower()
     return any(
         token in lowered
@@ -257,7 +336,7 @@ def _deep_merge(base: dict, incoming: dict) -> dict:
 
 
 def _parse_dotenv(path: Path) -> dict[str, str]:
-    """Pieni .env-lukija. Ei laajenna lainauksia pidemmälle kuin yksi kerros."""
+    """Small .env reader. Does not expand quotes beyond one layer."""
     if not path.is_file():
         return {}
     values: dict[str, str] = {}

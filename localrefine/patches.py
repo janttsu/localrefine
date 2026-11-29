@@ -1,7 +1,7 @@
-"""Unified diffien lukeminen, soveltaminen ja commit omalle haaralle.
+"""Read unified diffs, apply them, and commit on a dedicated branch.
 
-Polku ei saa karata projektin juuresta. Koko tiedoston poistoa ei tehdä.
-Jos konteksti on siirtynyt muutamalla rivillä, hunkia etsitään lähistöltä.
+A path must not escape the project root. A whole file is not deleted.
+If the context has moved by a few lines, the hunk is searched nearby.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 class PatchError(Exception):
-    """Diffiä ei voi soveltaa turvallisesti."""
+    """The diff cannot be applied safely."""
 
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -45,7 +45,7 @@ def parse_unified_diff(diff: str) -> list[FilePatch]:
             old = _clean_header_path(line[4:])
             index += 1
             if index >= len(lines) or not lines[index].startswith("+++ "):
-                raise PatchError("diffistä puuttuu +++-rivi")
+                raise PatchError("diff is missing the +++ line")
             new = _clean_header_path(lines[index][4:])
             current = FilePatch(old_path=old, new_path=new, hunks=[])
             files.append(current)
@@ -54,10 +54,10 @@ def parse_unified_diff(diff: str) -> list[FilePatch]:
             continue
         if line.startswith("@@"):
             if current is None:
-                raise PatchError("hunk ilman tiedosto-otsikkoa")
+                raise PatchError("hunk without a file header")
             match = _HUNK.match(line)
             if not match:
-                raise PatchError(f"hunk-otsikko ei aukea: {line}")
+                raise PatchError(f"hunk header does not parse: {line}")
             hunk = Hunk(old_start=int(match.group(1)))
             current.hunks.append(hunk)
             index += 1
@@ -66,37 +66,37 @@ def parse_unified_diff(diff: str) -> list[FilePatch]:
             hunk.lines.append(line)
         index += 1
     if not files:
-        raise PatchError("diffistä ei löytynyt tiedostoja")
+        raise PatchError("diff contained no files")
     return files
 
 
 def patch_paths(diff: str) -> list[str]:
-    """Suhteelliset polut, joihin diff kirjoittaa."""
+    """Relative paths the diff writes to."""
     paths: list[str] = []
     for file_patch in parse_unified_diff(diff):
         if file_patch.new_path == "/dev/null":
-            raise PatchError("tiedoston poistoa ei tehdä automaattisesti")
+            raise PatchError("file deletion is not done automatically")
         paths.append(file_patch.new_path)
     return paths
 
 
 def apply_patch(root: Path, diff: str) -> list[str]:
-    """Sovella diff. Kirjoitus tapahtuu vasta, kun jokainen tiedosto on laskettu."""
+    """Apply the diff. Writing happens only after every file has been computed."""
     root = root.resolve()
     planned: list[tuple[Path, str]] = []
     changed: list[str] = []
     for file_patch in parse_unified_diff(diff):
         if file_patch.new_path == "/dev/null":
-            raise PatchError("tiedoston poistoa ei tehdä automaattisesti")
+            raise PatchError("file deletion is not done automatically")
         rel = file_patch.new_path
         path = safe_path(root, rel)
         if file_patch.old_path == "/dev/null":
             if path.exists():
-                raise PatchError(f"tiedosto on jo olemassa: {rel}")
+                raise PatchError(f"file already exists: {rel}")
             original = ""
         else:
             if not path.is_file():
-                raise PatchError(f"tiedostoa ei löydy: {rel}")
+                raise PatchError(f"file not found: {rel}")
             original = path.read_text(encoding="utf-8", errors="replace")
         updated = apply_hunks(original, file_patch.hunks)
         planned.append((path, updated))
@@ -115,7 +115,7 @@ def apply_hunks(original: str, hunks: list[Hunk]) -> str:
         expected = 0 if hunk.old_start == 0 else max(hunk.old_start - 1, 0)
         start = _align(origin, hunk, expected, cursor)
         if start < cursor:
-            raise PatchError("hunkit menevät päällekkäin")
+            raise PatchError("hunks overlap")
         output.extend(origin[cursor:start])
         cursor = start
         for line in hunk.lines:
@@ -133,7 +133,7 @@ def apply_hunks(original: str, hunks: list[Hunk]) -> str:
             elif prefix == "+":
                 output.append(content_nl)
             else:
-                raise PatchError(f"odottamaton diff-rivi: {line!r}")
+                raise PatchError(f"unexpected diff line: {line!r}")
     output.extend(origin[cursor:])
     text = "".join(output)
     if original.endswith("\n") and text and not text.endswith("\n"):
@@ -143,14 +143,14 @@ def apply_hunks(original: str, hunks: list[Hunk]) -> str:
 
 def safe_path(root: Path, rel: str) -> Path:
     if not rel or rel == "/dev/null":
-        raise PatchError("kelvoton polku")
+        raise PatchError("invalid path")
     relative = Path(rel)
     if relative.is_absolute() or any(part == ".." for part in relative.parts):
-        raise PatchError(f"polku karkaa projektista: {rel}")
+        raise PatchError(f"path escapes the project: {rel}")
     root_resolved = root.resolve()
     dest = (root_resolved / relative).resolve()
     if dest != root_resolved and root_resolved not in dest.parents:
-        raise PatchError(f"polku karkaa projektista: {rel}")
+        raise PatchError(f"path escapes the project: {rel}")
     return dest
 
 
@@ -160,9 +160,9 @@ def git_repo(root: Path) -> bool:
 
 
 def path_is_clean(root: Path, rel: str) -> bool:
-    """True, jos git ei näe tallentamattomia muutoksia tässä polussa.
+    """True if git sees no uncommitted changes at this path.
 
-    Uusi tiedosto, jota ei vielä ole, on puhdas.
+    A new file that does not exist yet is clean.
     """
     result = _git(root, "status", "--porcelain", "--", rel)
     if result.returncode != 0:
@@ -171,13 +171,13 @@ def path_is_clean(root: Path, rel: str) -> bool:
 
 
 def accept_proposal(project: Path, proposal, touched: set[str]) -> list[str]:
-    """Tarkista puhtaus, kirjoita diff ja merkitse ehdotus hyväksytyksi.
+    """Check cleanliness, write the diff, and mark the proposal accepted.
 
-    proposal on analyzer.Proposal. Tyyppiä ei tuoda tähän, jotta kiertoa ei synny.
-    Jo hyväksyttyä ehdotusta ei kirjoiteta uudelleen.
+    proposal is analyzer.Proposal. The type is not imported here, so no cycle forms.
+    An already accepted proposal is not written again.
     """
     if getattr(proposal, "status", "") == "accepted":
-        raise PatchError("ehdotus on jo hyväksytty")
+        raise PatchError("proposal is already accepted")
     rels = patch_paths(proposal.patch)
     if git_repo(project):
         blocked = [
@@ -187,7 +187,7 @@ def accept_proposal(project: Path, proposal, touched: set[str]) -> list[str]:
         ]
         if blocked:
             raise PatchError(
-                "tiedostossa on omia tallentamattomia muutoksia: " + ", ".join(blocked)
+                "file has its own uncommitted changes: " + ", ".join(blocked)
             )
         proposal.clean_before = True
     else:
@@ -198,26 +198,83 @@ def accept_proposal(project: Path, proposal, touched: set[str]) -> list[str]:
     return rels
 
 
-def commit_accepted(root: Path, rels: list[str], task: str, titles: list[str]) -> str:
-    """Luo haaran localrefine/<aika>-<lyhenne> ja commitoi vain annetut polut."""
-    if not rels:
-        raise PatchError("ei commitoitavia tiedostoja")
+def ensure_work_branch(root: Path, task: str) -> str:
+    """Stay on the localrefine branch or create a new one. No push is done."""
     if not git_repo(root):
-        raise PatchError("kansio ei ole git-repositorio")
+        raise PatchError("directory is not a git repository")
+    current = _git(root, "branch", "--show-current")
+    name = current.stdout.strip()
+    if name.startswith("localrefine/"):
+        return name
     branch = _unique_branch(root, task)
     created = _git(root, "checkout", "-b", branch)
     if created.returncode != 0:
         detail = (created.stderr or created.stdout).strip()
-        raise PatchError(detail or "haaran luonti epäonnistui")
+        raise PatchError(detail or "branch creation failed")
+    return branch
+
+
+def commit_one(root: Path, rels: list[str], message: str) -> str:
+    """Commit only the given paths. Return the new commit sha."""
+    if not rels:
+        raise PatchError("no files to commit")
     added = _git(root, "add", "--", *rels)
     if added.returncode != 0:
         detail = (added.stderr or added.stdout).strip()
-        raise PatchError(detail or "git add epäonnistui")
+        raise PatchError(detail or "git add failed")
+    committed = _git(root, "commit", "-m", message, "--", *rels)
+    if committed.returncode != 0:
+        detail = (committed.stderr or committed.stdout).strip()
+        raise PatchError(detail or "commit failed")
+    sha = _git(root, "rev-parse", "HEAD")
+    if sha.returncode != 0:
+        raise PatchError("commit id was not obtained")
+    return sha.stdout.strip()
+
+
+def restore_paths(root: Path, rels: list[str]) -> None:
+    """Restore files to the last commit. A new file is removed."""
+    if not git_repo(root):
+        return
+    for rel in rels:
+        tracked = _git(root, "ls-files", "--error-unmatch", "--", rel)
+        path = root / rel
+        if tracked.returncode == 0:
+            _git(root, "checkout", "--", rel)
+        elif path.is_file():
+            path.unlink()
+
+
+def revert_commit(root: Path, sha: str) -> str:
+    """Run git revert. The original commit stays in history."""
+    reverted = _git(root, "revert", "--no-edit", sha)
+    if reverted.returncode != 0:
+        detail = (reverted.stderr or reverted.stdout).strip()
+        raise PatchError(detail or "revert failed")
+    new_sha = _git(root, "rev-parse", "HEAD")
+    return new_sha.stdout.strip()
+
+
+def commit_accepted(root: Path, rels: list[str], task: str, titles: list[str]) -> str:
+    """Create branch localrefine/<time>-<slug> and commit only the given paths."""
+    if not rels:
+        raise PatchError("no files to commit")
+    if not git_repo(root):
+        raise PatchError("directory is not a git repository")
+    branch = _unique_branch(root, task)
+    created = _git(root, "checkout", "-b", branch)
+    if created.returncode != 0:
+        detail = (created.stderr or created.stdout).strip()
+        raise PatchError(detail or "branch creation failed")
+    added = _git(root, "add", "--", *rels)
+    if added.returncode != 0:
+        detail = (added.stderr or added.stdout).strip()
+        raise PatchError(detail or "git add failed")
     message = _commit_message(task, titles)
     committed = _git(root, "commit", "-m", message, "--", *rels)
     if committed.returncode != 0:
         detail = (committed.stderr or committed.stdout).strip()
-        raise PatchError(detail or "commit epäonnistui")
+        raise PatchError(detail or "commit failed")
     return branch
 
 
@@ -236,7 +293,7 @@ def _align(origin: list[str], hunk: Hunk, expected: int, cursor: int) -> int:
         if _match_seq(origin, index, sequence):
             candidates.append(index)
     if not candidates:
-        raise PatchError("konteksti ei täsmää diffiin")
+        raise PatchError("context does not match the diff")
     candidates.sort(key=lambda index: (abs(index - expected), index))
     return candidates[0]
 
@@ -252,7 +309,7 @@ def _match_seq(origin: list[str], start: int, sequence: list[str]) -> bool:
 
 def _expect_match(origin: list[str], cursor: int, content: str) -> None:
     if cursor >= len(origin) or _norm(origin[cursor]) != _norm(content):
-        raise PatchError(f"rivi ei täsmää kohdassa {cursor + 1}")
+        raise PatchError(f"line does not match at {cursor + 1}")
 
 
 def _norm(value: str) -> str:
@@ -295,17 +352,17 @@ def _branch_exists(root: Path, name: str) -> bool:
 
 def _slug(task: str) -> str:
     text = task.lower()
-    for source, target in (("ä", "a"), ("ö", "o"), ("å", "a")):
+    for source, target in (("\u00e4", "a"), ("\u00f6", "o"), ("\u00e5", "a")):
         text = text.replace(source, target)
     text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
-    return (text[:32] or "muutos")
+    return (text[:32] or "change")
 
 
 def _commit_message(task: str, titles: list[str]) -> str:
-    first = task.strip().splitlines()[0] if task.strip() else "parannus"
+    first = task.strip().splitlines()[0] if task.strip() else "improvement"
     if len(first) > 72:
         first = first[:69] + "..."
-    lines = [f"LocalRefine: {first}", "", "Hyväksytyt ehdotukset:"]
+    lines = [f"LocalRefine: {first}", "", "Accepted proposals:"]
     for title in titles:
         lines.append(f"- {title}")
     return "\n".join(lines) + "\n"

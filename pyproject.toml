@@ -1,7 +1,7 @@
 [project]
 name = "localrefine"
 version = "0.1.0"
-description = "LocalRefine: paikallinen TUI-työkalu koodin parantamiseen Ollama-malleilla."
+description = "Local TUI for improving a project with Ollama models, cross-evaluation, and local prompt tools."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

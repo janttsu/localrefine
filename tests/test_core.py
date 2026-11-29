@@ -36,7 +36,7 @@ class ScriptedClient:
         self.base_url = "http://127.0.0.1:11434"
         self.calls: list[str] = []
         self.kinds: list[str] = []
-        self._models = models or ["malli-a", "malli-b"]
+        self._models = models or ["model-a", "model-b"]
 
     def health(self) -> str:
         return "test"
@@ -47,10 +47,10 @@ class ScriptedClient:
     def chat(self, model: str, messages: list[dict[str, str]], **kwargs) -> str:
         content = messages[-1]["content"]
         self.calls.append(model)
-        kind = "eval" if "Arvioi toisen" in content else "gen"
+        kind = "eval" if "Evaluate another model" in content else "gen"
         self.kinds.append(kind)
         if not self.replies:
-            raise OllamaError("scripti loppui")
+            raise OllamaError("script ended")
         text = self.replies.pop(0)
         if kind == "gen":
             return _timed(text, wall_seconds=1.5, output_tokens=30, eval_seconds=1.0, tokens_per_second=30)
@@ -62,14 +62,14 @@ def _settings(root: Path):
 
 
 def _proposal_json(title: str, rel: str = "app.py") -> str:
-    patch = f"--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-vanha\n+uusi\n"
+    patch = f"--- a/{rel}\n+++ b/{rel}\n@@ -1 +1 @@\n-old\n+new\n"
     return json.dumps(
         {
             "proposals": [
                 {
                     "title": title,
-                    "summary": "pieni korjaus",
-                    "rationale": "koska",
+                    "summary": "small fix",
+                    "rationale": "because",
                     "risk": "low",
                     "file": rel,
                     "patch": patch,
@@ -94,11 +94,11 @@ def _eval_json(*scores: int, notes: str = "ok") -> str:
 
 class JsonTests(unittest.TestCase):
     def test_extracts_fenced_json_after_think(self) -> None:
-        text = '<think>älä näytä tätä</think>\n```json\n{"proposals": []}\n```'
+        text = '<think>do not show this</think>\n```json\n{"proposals": []}\n```'
         self.assertEqual(extract_json(text), {"proposals": []})
 
     def test_unclosed_think_keeps_following_object(self) -> None:
-        text = '<think>kesken {"a": 1}'
+        text = '<think>partial {"a": 1}'
         self.assertEqual(extract_json(text), {"a": 1})
 
 
@@ -112,8 +112,8 @@ class ScoreTests(unittest.TestCase):
         self.assertLessEqual(score, 1)
 
     def test_good_proposals_hide_the_weak_ones(self) -> None:
-        strong = Proposal("1", "a", "vahva", "", "", "low", "a.py", "diff", score=0.8)
-        weak = Proposal("2", "b", "heikko", "", "", "low", "b.py", "diff", score=0.4)
+        strong = Proposal("1", "a", "strong", "", "", "low", "a.py", "diff", score=0.8)
+        weak = Proposal("2", "b", "weak", "", "", "low", "b.py", "diff", score=0.4)
         shown = good_proposals([weak, strong], 0.65)
         self.assertEqual([item.id for item in shown], ["1"])
 
@@ -121,36 +121,36 @@ class ScoreTests(unittest.TestCase):
 class ChooseTests(unittest.TestCase):
     def test_best_model_stays_first_and_explorer_can_be_unseen(self) -> None:
         stats = {
-            "paras": ModelStat("paras", 0.9, 5, 3, 4, 4, ""),
-            "heikko": ModelStat("heikko", 0.2, 5, 0, 4, 4, ""),
-            "uusi": ModelStat("uusi", 0.55, 0, 0, 0, 0, ""),
+            "best": ModelStat("best", 0.9, 5, 3, 4, 4, ""),
+            "weak": ModelStat("weak", 0.2, 5, 0, 4, 4, ""),
+            "fresh": ModelStat("fresh", 0.55, 0, 0, 0, 0, ""),
         }
         # samples 0 means unseen prior, choose_models treats samples < 2 as explorer material.
-        # uusi.samples is 0, so it is unseen.
+        # fresh.samples is 0, so it is unseen.
         import random
 
         chosen = choose_models(
-            ["paras", "heikko", "uusi"],
+            ["best", "weak", "fresh"],
             stats,
             k=2,
             explore_rate=1,
             rng=random.Random(1),
         )
-        self.assertEqual(chosen[0], "paras")
-        self.assertIn("uusi", chosen)
-        self.assertNotIn("heikko", chosen)
+        self.assertEqual(chosen[0], "best")
+        self.assertIn("fresh", chosen)
+        self.assertNotIn("weak", chosen)
 
     def test_single_model_is_returned(self) -> None:
-        self.assertEqual(choose_models(["aino"], {}, k=2, explore_rate=1), ["aino"])
+        self.assertEqual(choose_models(["solo"], {}, k=2, explore_rate=1), ["solo"])
 
 
 class StoreTests(unittest.TestCase):
     def test_first_sample_replaces_the_prior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "db.sqlite")
-            store.record_outcome("malli", 0.8, won=True, generated=1)
-            store.record_outcome("malli", 0.4, won=False, evaluated=1)
-            stat = store.stats_map()["malli"]
+            store.record_outcome("model", 0.8, won=True, generated=1)
+            store.record_outcome("model", 0.4, won=False, evaluated=1)
+            stat = store.stats_map()["model"]
             self.assertEqual(stat.samples, 2)
             self.assertAlmostEqual(stat.ema_score, 0.8 * 0.65 + 0.4 * 0.35)
             self.assertEqual(stat.wins, 1)
@@ -174,8 +174,8 @@ base_url = "http://127.0.0.1:9"
 timeout_seconds = 12
 
 [models]
-light = ["yksi"]
-heavy = ["kaksi", "yksi"]
+light = ["one"]
+heavy = ["two", "one"]
 
 [run]
 min_score = 0.5
@@ -188,7 +188,7 @@ generators = 3
         self.assertEqual(settings.timeout_seconds, 12)
         self.assertEqual(settings.min_score, 0.5)
         self.assertEqual(settings.generators, 3)
-        self.assertEqual(settings.model_names(), ["yksi", "kaksi"])
+        self.assertEqual(settings.model_names(), ["one", "two"])
 
     def test_empty_host_uses_local_ollama(self) -> None:
         self.assertEqual(resolve_base_url(""), "http://127.0.0.1:11434")
@@ -203,27 +203,27 @@ class ScanTests(unittest.TestCase):
     def test_skips_dependencies_and_binary_and_picks_task_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "app.py").write_text("def keskiarvo(luvut):\n    return 0\n", encoding="utf-8")
-            (root / "muu.py").write_text("print('hello')\n", encoding="utf-8")
-            nested = root / "node_modules" / "paketti"
+            (root / "app.py").write_text("def average(values):\n    return 0\n", encoding="utf-8")
+            (root / "other.py").write_text("print('hello')\n", encoding="utf-8")
+            nested = root / "node_modules" / "package"
             nested.mkdir(parents=True)
             (nested / "skip.py").write_text("skip = 1\n", encoding="utf-8")
             venv = root / ".venv" / "lib"
             venv.mkdir(parents=True)
             (venv / "skip.py").write_text("x = 1\n", encoding="utf-8")
-            (root / "kuva.py").write_bytes(b"\0\0not text")
+            (root / "image.py").write_bytes(b"\0\0not text")
             settings = _settings(root)
             files, _warnings = scan_project(root, settings)
             rels = {item.rel for item in files}
-            self.assertEqual(rels, {"app.py", "muu.py"})
+            self.assertEqual(rels, {"app.py", "other.py"})
             settings.max_files = 1
-            chosen = select_files(files, "korjaa keskiarvo", settings)
+            chosen = select_files(files, "fix average", settings)
             self.assertEqual(chosen[0].rel, "app.py")
 
     def test_empty_project_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "kuva.bin").write_bytes(b"\0\1")
+            (root / "image.bin").write_bytes(b"\0\1")
             with self.assertRaises(ProjectEmpty):
                 scan_project(root, _settings(root))
 
@@ -279,11 +279,11 @@ class PatchTests(unittest.TestCase):
                 apply_patch(Path(tmp), diff)
 
     def test_creates_a_new_file(self) -> None:
-        diff = "--- /dev/null\n+++ b/uusi.py\n@@ -0,0 +1 @@\n+print('ok')\n"
+        diff = "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+print('ok')\n"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             apply_patch(root, diff)
-            self.assertEqual((root / "uusi.py").read_text(encoding="utf-8"), "print('ok')\n")
+            self.assertEqual((root / "new.py").read_text(encoding="utf-8"), "print('ok')\n")
 
     def test_accept_and_commit_on_a_clean_repo(self) -> None:
         old = "def add(a, b):\n    return a - b\n"
@@ -303,13 +303,13 @@ class PatchTests(unittest.TestCase):
             _git(root, "config", "user.email", "test@example.com")
             _git(root, "config", "user.name", "Test")
             _git(root, "add", "maths.py")
-            _git(root, "commit", "-m", "alku")
+            _git(root, "commit", "-m", "start")
             proposal = Proposal(
-                "p1", "malli", "Korjaa yhteenlasku", "", "", "low", "maths.py", diff, score=0.9
+                "p1", "model", "Fix the sum", "", "", "low", "maths.py", diff, score=0.9
             )
             accept_proposal(root, proposal, set())
             self.assertEqual(proposal.status, "accepted")
-            branch = commit_accepted(root, ["maths.py"], "korjaa yhteenlasku", ["Korjaa yhteenlasku"])
+            branch = commit_accepted(root, ["maths.py"], "fix the sum", ["Fix the sum"])
             head = subprocess.run(
                 ["git", "-C", str(root), "branch", "--show-current"],
                 check=True,
@@ -328,7 +328,7 @@ class PatchTests(unittest.TestCase):
             _git(root, "config", "user.email", "test@example.com")
             _git(root, "config", "user.name", "Test")
             _git(root, "add", "maths.py")
-            _git(root, "commit", "-m", "alku")
+            _git(root, "commit", "-m", "start")
             target.write_text("def add(a, b):\n    return a - b  # oma\n", encoding="utf-8")
             diff = "--- a/maths.py\n+++ b/maths.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
             proposal = Proposal("p2", "m", "x", "", "", "low", "maths.py", diff, score=0.9)
@@ -345,7 +345,7 @@ class PipelineTests(unittest.TestCase):
             store = Store(root / "db.sqlite")
             client = ScriptedClient(
                 [
-                    _proposal_json("Hyvä korjaus"),
+                    _proposal_json("Good fix"),
                     _proposal_json("Vaarallinen"),
                     _eval_json(9, 9, 9, 8),
                     _eval_json(9, 1, 9, 9),
@@ -356,29 +356,29 @@ class PipelineTests(unittest.TestCase):
                 settings=_settings(root),
                 store=store,
                 project=root,
-                task="korjaa yhteenlasku",
-                models=["malli-a", "malli-b"],
+                task="fix the sum",
+                models=["model-a", "model-b"],
             )
             self.assertEqual(client.kinds, ["gen", "gen", "eval", "eval"])
-            self.assertEqual(client.calls, ["malli-a", "malli-b", "malli-b", "malli-a"])
+            self.assertEqual(client.calls, ["model-a", "model-b", "model-b", "model-a"])
             self.assertEqual(len(result.shown), 1)
-            self.assertEqual(result.shown[0].model, "malli-a")
+            self.assertEqual(result.shown[0].model, "model-a")
             self.assertFalse(result.shown[0].self_evaluated)
             stats = store.stats_map()
-            self.assertGreater(stats["malli-a"].ema_score, stats["malli-b"].ema_score)
-            self.assertEqual(stats["malli-a"].wins, 1)
-            self.assertEqual(stats["malli-a"].samples, 1)
-            self.assertAlmostEqual(stats["malli-a"].generate_seconds, 1.5)
-            # Generointi 30 tok/s, sen jälkeinen arviointi 60 tok/s.
-            self.assertAlmostEqual(stats["malli-a"].ema_tps, 30 * 0.65 + 60 * 0.35)
+            self.assertGreater(stats["model-a"].ema_score, stats["model-b"].ema_score)
+            self.assertEqual(stats["model-a"].wins, 1)
+            self.assertEqual(stats["model-a"].samples, 1)
+            self.assertAlmostEqual(stats["model-a"].generate_seconds, 1.5)
+            # Generate at 30 tok/s, then evaluate at 60 tok/s.
+            self.assertAlmostEqual(stats["model-a"].ema_tps, 30 * 0.65 + 60 * 0.35)
             self.assertAlmostEqual(
-                stats["malli-a"].quality_per_minute or 0,
-                stats["malli-a"].ema_score / 1.5 * 60,
+                stats["model-a"].quality_per_minute or 0,
+                stats["model-a"].ema_score / 1.5 * 60,
             )
             history = store.efficiency_history()
-            own = [item for item in history if item.model == "malli-a"]
+            own = [item for item in history if item.model == "model-a"]
             self.assertEqual(len(own), 1)
-            self.assertAlmostEqual(own[0].quality_per_minute or 0, stats["malli-a"].quality_per_minute or 0)
+            self.assertAlmostEqual(own[0].quality_per_minute or 0, stats["model-a"].quality_per_minute or 0)
             store.close()
 
     def test_single_model_is_penalized(self) -> None:
@@ -388,7 +388,7 @@ class PipelineTests(unittest.TestCase):
             store = Store(root / "db.sqlite")
             client = ScriptedClient(
                 [_proposal_json("Ainoa"), _eval_json(9, 9, 9, 8)],
-                models=["malli-a"],
+                models=["model-a"],
             )
             result = improve_project(
                 client=client,
@@ -396,11 +396,11 @@ class PipelineTests(unittest.TestCase):
                 store=store,
                 project=root,
                 task="dokumentoi",
-                models=["malli-a"],
+                models=["model-a"],
             )
             self.assertTrue(result.proposals[0].self_evaluated)
             self.assertAlmostEqual(result.proposals[0].score or 0, combined_score(9, 9, 9, 8) - 0.15)
-            self.assertTrue(any("itsearvio" in warning for warning in result.warnings))
+            self.assertTrue(any("self-evaluation" in warning for warning in result.warnings))
             store.close()
 
 
@@ -420,13 +420,13 @@ class BenchmarkTests(unittest.TestCase):
                 client,
                 _settings(Path(tmp)),
                 store,
-                models=["malli-a", "malli-b"],
+                models=["model-a", "model-b"],
                 tasks=builtin_tasks()[:1],
             )
             self.assertEqual(len(report.rows), 2)
             scores = {row.model: row.score for row in report.rows}
-            self.assertGreater(scores["malli-a"], scores["malli-b"])
-            stat = store.stats_map()["malli-a"]
+            self.assertGreater(scores["model-a"], scores["model-b"])
+            stat = store.stats_map()["model-a"]
             self.assertEqual(stat.samples, 1)
             self.assertEqual(stat.wins, 1)
             self.assertEqual(stat.generations, 1)
@@ -453,7 +453,7 @@ class TimingTests(unittest.TestCase):
 
     def test_yield_uses_quality_and_generation_time(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "vanha.sqlite"
+            path = Path(tmp) / "old.sqlite"
             raw = sqlite3_connect(path)
             raw.executescript(
                 """

@@ -1,9 +1,9 @@
-"""Ristiinarviointi ja pisteytys.
+"""Cross-evaluation and scoring.
 
-Ehdotuksen tekijä ei arvioi omaa patchiaan, jos toinen malli on käytössä.
-Yhden mallin ajossa itsearviointi sallitaan, mutta pisteestä vähennetään 0.15.
-Turvallisuuspiste 3 tai alle kattoaa kokonaispisteen 0.40:een, joten
-ehdotus ei ylitä oletuskynnystä 0.65.
+The proposal's author does not evaluate its own patch when another model is available.
+In a single-model run, self-evaluation is allowed, but 0.15 is subtracted from the score.
+A safety score of 3 or below caps the total score at 0.40, so
+the proposal does not exceed the default threshold of 0.65.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from localrefine.analyzer import (
 )
 from localrefine.ollama import CallObserver, ChatClient, OllamaError, OllamaUnavailable
 
-# Painot: oikeellisuus, turvallisuus, hyödyllisyys, selkeys. Summa 1.
+# Weights: correctness, safety, usefulness, clarity. Sum is 1.
 WEIGHTS = (0.35, 0.25, 0.25, 0.15)
 SELF_EVAL_PENALTY = 0.15
 SAFETY_FLOOR = 3.0
@@ -28,7 +28,7 @@ SAFETY_CAP = 0.40
 
 
 def combined_score(correctness: float, safety: float, usefulness: float, clarity: float) -> float:
-    """Yhden arvioijan piste väliltä 0..1."""
+    """One evaluator's score between 0 and 1."""
     values = [_clamp_dim(correctness), _clamp_dim(safety), _clamp_dim(usefulness), _clamp_dim(clarity)]
     raw = sum(weight * value for weight, value in zip(WEIGHTS, values, strict=True)) / 10
     if values[1] <= SAFETY_FLOOR:
@@ -51,7 +51,7 @@ def cross_evaluate(
     rubric: str = "",
     on_call: CallObserver | None = None,
 ) -> list[str]:
-    """Arvioi ehdotukset ristiin. Palauta varoitukset. Päivittää proposal.score."""
+    """Cross-evaluate proposals. Return warnings. Updates proposal.score."""
     warnings: list[str] = []
     by_rel = {source.rel: source.text for source in files}
     participants = [model for model in models if model]
@@ -66,7 +66,7 @@ def cross_evaluate(
         for evaluator in evaluators:
             if cancel is not None:
                 cancel.raise_if()
-            progress(f"Arvioidaan: {evaluator} ← {proposal.model} ({proposal.title})")
+            progress(f"Evaluating: {evaluator} ← {proposal.model} ({proposal.title})")
             try:
                 evaluation = evaluate_one(
                     client,
@@ -81,12 +81,12 @@ def cross_evaluate(
                     on_call=on_call,
                 )
             except OllamaUnavailable as exc:
-                # Yhteys katkesi. Jo saadut arviot säilyvät, uusia kutsuja ei tehdä.
-                warnings.append(f"Ollama keskeytti arvioinnin: {exc}")
+                # Connection lost. Evaluations already received are kept; no further calls are made.
+                warnings.append(f"Ollama stopped evaluation: {exc}")
                 aborted = True
                 break
             except (OllamaError, ValueError) as exc:
-                warnings.append(f"{evaluator} ei arvioinut ehdotusta {proposal.id}: {exc}")
+                warnings.append(f"{evaluator} did not evaluate proposal {proposal.id}: {exc}")
                 continue
             proposal.evaluations.append(evaluation)
     for proposal in proposals:
@@ -114,7 +114,7 @@ def evaluate_one(
             "content": build_eval_prompt(task, proposal, original, rubric),
         },
     ]
-    # Arvio on lyhyt JSON. Pidetään lämpötila matalana, jotta pisteet ovat vakaampia.
+    # The evaluation is short JSON. Keep the temperature low so scores stay steadier.
     raw = _complete(
         client,
         evaluator,
@@ -133,7 +133,7 @@ def evaluate_one(
             {"role": "assistant", "content": raw[:2000]},
             {
                 "role": "user",
-                "content": "Palauta vain JSON-objekti kentillä correctness, safety, usefulness, clarity ja notes.",
+                "content": "Return only a JSON object with the fields correctness, safety, usefulness, clarity, and notes.",
             },
         ]
         raw = _complete(
@@ -154,37 +154,37 @@ def evaluate_one(
 def build_eval_prompt(task: str, proposal: Proposal, original: str, rubric: str = "") -> str:
     excerpt = original[:12_000]
     lines = [
-        "Arvioi toisen mallin koodiehdotus. Älä kirjoita uutta patchia.",
-        "Ole tiukka: yleinen kehu ilman korjausta ei ole korkea piste.",
+        "Evaluate another model's code proposal. Do not write a new patch.",
+        "Be strict: general praise without a fix is not a high score.",
         "",
-        "Tehtävä:",
+        "Task:",
         task.strip(),
         "",
-        f"Ehdotuksen tekijä: {proposal.model}",
-        f"Otsikko: {proposal.title}",
-        f"Yhteenveto: {proposal.summary}",
-        f"Tiedosto: {proposal.file}",
+        f"Proposal author: {proposal.model}",
+        f"Title: {proposal.title}",
+        f"Summary: {proposal.summary}",
+        f"File: {proposal.file}",
         "",
-        "Alkuperäinen tiedosto (voi olla katkaistu):",
-        excerpt or "(ei lähdetekstiä)",
+        "Original file (may be truncated):",
+        excerpt or "(no source text)",
         "",
         "Patch:",
         proposal.patch[:12_000],
     ]
     if rubric.strip():
-        lines.extend(["", "Arviointiohje:", rubric.strip()])
+        lines.extend(["", "Scoring guide:", rubric.strip()])
     lines.extend(
         [
             "",
-            "Anna vain JSON:",
-            '{"correctness":0,"safety":0,"usefulness":0,"clarity":0,"notes":"lyhyt suomeksi"}',
+            "Return only JSON:",
+            '{"correctness":0,"safety":0,"usefulness":0,"clarity":0,"notes":"short note"}',
             "",
-            "Pisteet ovat kokonaislukuja 0-10.",
-            "correctness: korjaako muutos tehtävän ja säilyykö muu toiminta.",
-            "safety: ei tietoturvaregressiota eikä vaarallista poistoa.",
-            "usefulness: onko muutos tehtävän kannalta tarpeen.",
-            "clarity: onko diff ymmärrettävä ja rajattu.",
-            "Jos teksti ei ole kelvollinen unified diff, correctness on enintään 3.",
+            "Scores are integers from 0 to 10.",
+            "correctness: whether the change fixes the task and other behavior is preserved.",
+            "safety: no security regression and no dangerous deletion.",
+            "usefulness: whether the change is needed for the task.",
+            "clarity: whether the diff is understandable and limited.",
+            "If the text is not a valid unified diff, correctness is at most 3.",
         ]
     )
     return "\n".join(lines)
@@ -192,14 +192,14 @@ def build_eval_prompt(task: str, proposal: Proposal, original: str, rubric: str 
 
 def parse_evaluation(payload: Any, evaluator: str) -> Evaluation:
     if not isinstance(payload, dict):
-        raise ValueError("arvio ei ollut JSON-objekti")
-    notes = str(payload.get("notes") or payload.get("kommentti") or "")[:500]
+        raise ValueError("evaluation was not a JSON object")
+    notes = str(payload.get("notes") or "")[:500]
     return Evaluation(
         evaluator=evaluator,
-        correctness=_dim(payload, "correctness", "oikeellisuus"),
-        safety=_dim(payload, "safety", "turvallisuus"),
-        usefulness=_dim(payload, "usefulness", "hyodyllisyys", "hyödyllisyys"),
-        clarity=_dim(payload, "clarity", "selkeys"),
+        correctness=_dim(payload, "correctness"),
+        safety=_dim(payload, "safety"),
+        usefulness=_dim(payload, "usefulness"),
+        clarity=_dim(payload, "clarity"),
         notes=notes,
     )
 
@@ -224,7 +224,7 @@ def item_score(evaluation: Evaluation) -> float:
 
 
 def good_proposals(proposals: list[Proposal], min_score: float) -> list[Proposal]:
-    """Vain kynnyksen ylittävät, pisteiden mukaan laskevasti."""
+    """Only those above the threshold, in descending score order."""
     chosen = [
         proposal
         for proposal in proposals
@@ -247,14 +247,14 @@ def _dim(payload: dict[str, Any], *keys: str) -> float:
     for key in keys:
         if key in payload:
             return _clamp_dim(payload[key])
-    raise ValueError("arviosta puuttuu pistekenttä")
+    raise ValueError("evaluation is missing a score field")
 
 
 def _clamp_dim(value: Any) -> float:
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError("piste ei ole luku") from exc
+        raise ValueError("score is not a number") from exc
     return max(0.0, min(10.0, number))
 
 

@@ -1,15 +1,21 @@
-"""TUI käynnistyy ja näyttää vain kynnyksen ylittävät ehdotukset."""
+"""The TUI starts and shows only proposals that clear the threshold."""
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
+os.environ["LOCALREFINE_NO_MACHINE"] = "1"
+os.environ["LOCALREFINE_NO_UPDATES"] = "1"
+
 from localrefine.analyzer import Proposal
 from localrefine.config import load_settings
 from localrefine.store import Store
-from localrefine.ui import LocalRefineApp, ProposalScreen
+from localrefine.ollama import InstalledModel
+from localrefine.refine_ui import RefineStartScreen
+from localrefine.ui import LocalRefineApp, ModelsScreen, ProposalScreen
 
 
 class FakeClient:
@@ -22,7 +28,18 @@ class FakeClient:
         return ["qwen2.5-coder:7b", "qwen2.5-coder:14b"]
 
     def chat(self, *args, **kwargs) -> str:
-        raise AssertionError("testi ei saa kutsua mallia")
+        raise AssertionError("the test must not call a model")
+
+    def list_model_info(self) -> list[InstalledModel]:
+        return [
+            InstalledModel(
+                "demo:1b",
+                "1b",
+                1024 ** 3,
+                "sha256:abcdef1234567890",
+                "2026-01-02T03:04:05Z",
+            )
+        ]
 
 
 class UiTests(unittest.IsolatedAsyncioTestCase):
@@ -46,8 +63,8 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 strong = Proposal(
                     "p-strong",
                     "coder-small",
-                    "Korjaa jakolasku",
-                    "tyhjä lista",
+                    "Fix the division",
+                    "empty list",
                     "",
                     "low",
                     "app.py",
@@ -57,8 +74,8 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 weak = Proposal(
                     "p-weak",
                     "coder-large",
-                    "Turha muutos",
-                    "ei kannata",
+                    "Needless change",
+                    "not worth it",
                     "",
                     "high",
                     "app.py",
@@ -82,6 +99,12 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(proposals.row_count, 1)
                 lead = str(screen.query_one("#lead").content)
                 self.assertIn("etsi bugit", lead)
+                pilot.app.push_screen(RefineStartScreen())
+                await pilot.pause()
+                self.assertIsNotNone(pilot.app.screen.query_one("#draft"))
+                pilot.app.push_screen(ModelsScreen())
+                await pilot.pause()
+                self.assertEqual(pilot.app.screen.query_one("#modeltable").row_count, 1)
             store.close()
 
 

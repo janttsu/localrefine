@@ -1,12 +1,13 @@
-"""SQLite-tallennus ehdotuksille ja mallien paremmuusjärjestykselle.
+"""SQLite storage for proposals and model rankings.
 
-Sekä tavallinen ajo että benchmark päivittävät samaa liukuvaa keskiarvoa.
-Automaattinen mallivalinta suosii korkeaa keskiarvoa ja jättää silti
-satunnaisen haastajapaikan, jotta uusi malli pääsee kokeiluun.
+Both an ordinary run and a benchmark update the same moving average.
+Automatic model selection prefers a high average and still leaves
+a random challenger slot so a new model can be tried.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import sqlite3
@@ -18,11 +19,11 @@ from pathlib import Path
 from localrefine.analyzer import Proposal
 from localrefine.ollama import ChatResult
 
-# Ensimmäinen mitattu pistemäärä korvaa priorin. Sen jälkeen uudet
-# näytteet liukuvat tällä painolla, jotta yksi huono ajo ei pyyhi historiaa.
+# The first measured score replaces the prior. After that, new
+# samples move with this weight so one bad run does not wipe the history.
 EMA_ALPHA = 0.35
 UNSEEN_PRIOR = 0.55
-# Malli, joka ei tuottanut jäsennettävää ehdotusta, saa pienen luotettavuuspisaran.
+# A model that produced no parseable proposal gets a small reliability drop.
 FORMAT_FAILURE_SCORE = 0.15
 
 
@@ -41,19 +42,22 @@ class ModelStat:
     total_output_tokens: int = 0
     ema_tps: float = 0
     speed_samples: int = 0
+    patch_successes: int = 0
+    test_passes: int = 0
+    test_failures: int = 0
 
     @property
     def avg_generate_seconds(self) -> float:
-        """Keskimääräinen odotus yhtä generointiyritystä kohti."""
+        """Average wait per generation attempt."""
         if self.generations <= 0:
             return 0.0
         return self.generate_seconds / self.generations
 
     @property
     def quality_per_minute(self) -> float | None:
-        """Laadun liukuva keskiarvo per minuutti generointiaikaa.
+        """Moving average of quality per minute of generation time.
 
-        None, jos laatua tai aikaa ei ole vielä mitattu.
+        None if quality or time has not been measured yet.
         """
         average = self.avg_generate_seconds
         if self.samples <= 0 or average <= 0:
@@ -62,8 +66,27 @@ class ModelStat:
 
 
 @dataclass
+class ModelActivity:
+    uses: int
+    task_types: str
+    last_used: str
+
+
+def _task_kind(label: str) -> str:
+    if label == "refine":
+        return "refine"
+    if label == "explore":
+        return "explore"
+    if label == "improve":
+        return "code"
+    if label:
+        return "benchmark"
+    return "other"
+
+
+@dataclass
 class EfficiencyPoint:
-    """Yksi ajokohtainen hyöty/kustannus-näyte."""
+    """One benefit/cost sample for a run."""
 
     created_at: str
     model: str
@@ -86,7 +109,7 @@ _SPARK = "▁▂▃▄▅▆▇█"
 
 
 def sparkline(values: list[float]) -> str:
-    """Pieni suunta vanhimmasta uusimpaan. Tyhjä sarja on viiva."""
+    """A small direction from oldest to newest. An empty series is a dash."""
     if not values:
         return "–"
     low = min(values)
@@ -102,25 +125,76 @@ def sparkline(values: list[float]) -> str:
     return "".join(chars)
 
 
+def preference_of(stat: ModelStat | None, speed_bias: float | None = None) -> float:
+    """Quality × test reliability × speed factor.
+
+    speed_bias 0 weights quality only, 1 speed only. None keeps
+    the previous product so the old order does not change by accident.
+    """
+    if stat is None or stat.samples <= 0:
+        quality = UNSEEN_PRIOR
+    else:
+        quality = stat.ema_score
+    trials = 0 if stat is None else stat.test_passes + stat.test_failures
+    if trials <= 0:
+        reliability = 1.0
+    else:
+        reliability = (stat.test_passes + 1) / (trials + 2)
+    speed = 1.0
+    if stat is not None and stat.speed_samples > 0 and stat.ema_tps > 0:
+        speed = min(1.4, max(0.6, stat.ema_tps / 30))
+    base = quality * reliability * speed
+    if speed_bias is None:
+        return base
+    bias = min(1.0, max(0.0, speed_bias))
+    speed_score = 0.5
+    if stat is not None and stat.speed_samples > 0 and stat.ema_tps > 0:
+        speed_score = min(1.0, stat.ema_tps / 40)
+    return (1 - bias) * (quality * reliability) + bias * speed_score
+
+
+def selection_reason(name: str, stat: ModelStat | None, role: str, speed_bias: float | None = None) -> str:
+    """One line for the TUI: why this model got the role."""
+    weight = preference_of(stat, speed_bias)
+    if stat is None or stat.samples <= 0:
+        return f"{role} {name}: no history, prior {UNSEEN_PRIOR:.2f}, weight {weight:.2f}" + _bias_note(speed_bias)
+    speed = f"{stat.ema_tps:.0f} tok/s" if stat.speed_samples else "speed unknown"
+    trials = stat.test_passes + stat.test_failures
+    tests = f"tests {stat.test_passes}/{trials}" if trials else "no tests have been run"
+    return (
+        f"{role} {name}: quality {stat.ema_score:.2f}, {tests}, {speed}, "
+        f"successful patches {stat.patch_successes}, weight {weight:.2f}"
+        + _bias_note(speed_bias)
+    )
+
+
+def _bias_note(speed_bias: float | None) -> str:
+    if speed_bias is None:
+        return ""
+    speed = int(round(min(1.0, max(0.0, speed_bias)) * 100))
+    return f", weighting quality {100 - speed}% / speed {speed}%"
+
+
 def choose_models(
     available: list[str],
     stats: dict[str, ModelStat],
     k: int,
     explore_rate: float,
     rng: random.Random | None = None,
+    speed_bias: float | None = None,
 ) -> list[str]:
-    """Valitse generaattorit.
+    """Choose generators.
 
-    Paras malli on aina mukana. Jos malleja on vähintään kaksi, valitaan
-    vähintään kaksi, jotta ristiinarviointi onnistuu. explore_rate on
-    todennäköisyys sille, että yksi paikka annetaan vähän nähdylle mallille.
+    The best model is always included. If there are at least two models, at least
+    two are chosen so cross-evaluation can succeed. explore_rate is
+    the probability that one slot is given to a rarely seen model.
     """
     rng = rng or random.Random()
     if not available:
         return []
     pool = list(dict.fromkeys(available))
     target = min(len(pool), max(k, 2 if len(pool) >= 2 else 1))
-    ranked = sorted(pool, key=lambda name: (-_ema(stats, name), name))
+    ranked = sorted(pool, key=lambda name: (-preference_of(stats.get(name), speed_bias), name))
     chosen = [ranked[0]]
     rest = ranked[1:]
     if target >= 2 and rest and rng.random() < explore_rate:
@@ -153,13 +227,44 @@ class Store:
         with self._lock:
             self._db.close()
 
+    def model_activity(self) -> dict[str, ModelActivity]:
+        """Use counts, task types, and the latest call, per model."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT model, label, created_at FROM model_calls"
+            ).fetchall()
+        buckets: dict[str, dict[str, object]] = {}
+        for row in rows:
+            bucket = buckets.setdefault(
+                str(row["model"]),
+                {"uses": 0, "kinds": set(), "last": ""},
+            )
+            bucket["uses"] = int(bucket["uses"]) + 1
+            kinds = bucket["kinds"]
+            assert isinstance(kinds, set)
+            kinds.add(_task_kind(str(row["label"] or "")))
+            stamp = str(row["created_at"] or "")
+            if stamp > str(bucket["last"]):
+                bucket["last"] = stamp
+        result: dict[str, ModelActivity] = {}
+        for model, bucket in buckets.items():
+            kinds = bucket["kinds"]
+            assert isinstance(kinds, set)
+            result[model] = ModelActivity(
+                uses=int(bucket["uses"]),
+                task_types=", ".join(sorted(str(kind) for kind in kinds)),
+                last_used=str(bucket["last"]),
+            )
+        return result
+
     def model_stats(self) -> list[ModelStat]:
         with self._lock:
             rows = self._db.execute(
                 """
                 SELECT model, ema_score, samples, wins, generations, evaluations, updated_at,
                        total_wall_seconds, generate_seconds, evaluate_seconds,
-                       total_output_tokens, ema_tps, speed_samples
+                       total_output_tokens, ema_tps, speed_samples,
+                       patch_successes, test_passes, test_failures
                 FROM model_stats
                 ORDER BY ema_score DESC, samples DESC, model ASC
                 """
@@ -178,7 +283,7 @@ class Store:
         generated: int = 0,
         evaluated: int = 0,
     ) -> None:
-        """Päivitä liukuva keskiarvo. score=None päivittää vain laskurit."""
+        """Update the moving average. score=None updates the counters only."""
         now = _now()
         with self._lock:
             row = self._db.execute(
@@ -228,7 +333,7 @@ class Store:
         run_id: int | None,
         label: str = "",
     ) -> None:
-        """Tallenna yhden kutsun kesto. Laatupiste tulee myöhemmin snapshotissa."""
+        """Save the duration of one call. The quality score arrives later in the snapshot."""
         kind = role if role in {"generate", "evaluate"} else "generate"
         with self._lock:
             self._ensure_model(model)
@@ -305,7 +410,7 @@ class Store:
         *,
         kind: str,
     ) -> None:
-        """Kirjaa tämän ajon laadun ja siihen kuluneen ajan omaksi näytteeksi."""
+        """Record this run's quality and the time it took as its own sample."""
         with self._lock:
             rows = self._db.execute(
                 """
@@ -373,7 +478,7 @@ class Store:
         return [_point_from_row(row) for row in rows]
 
     def yield_series(self, limit_per_model: int = 12) -> dict[str, list[float]]:
-        """Laatu/minuutti vanhimmasta uusimpaan, enintään limit näytettä per malli."""
+        """Quality per minute from oldest to newest, at most limit samples per model."""
         with self._lock:
             rows = self._db.execute(
                 """
@@ -388,6 +493,25 @@ class Store:
             value = float(row["score"]) / float(row["generate_seconds"]) * 60
             series.setdefault(str(row["model"]), []).append(value)
         return {model: values[-limit_per_model:] for model, values in series.items()}
+
+    def record_apply(self, model: str, *, committed: bool, tests_passed: bool | None) -> None:
+        """Record a successful patch and whether the tests passed."""
+        with self._lock:
+            self._ensure_model(model)
+            sets = ["updated_at = ?"]
+            params: list[object] = [_now()]
+            if committed:
+                sets.append("patch_successes = patch_successes + 1")
+            if tests_passed is True:
+                sets.append("test_passes = test_passes + 1")
+            elif tests_passed is False:
+                sets.append("test_failures = test_failures + 1")
+            params.append(model)
+            self._db.execute(
+                f"UPDATE model_stats SET {', '.join(sets)} WHERE model = ?",
+                params,
+            )
+            self._db.commit()
 
     def start_run(self, kind: str, project: str, task: str, models: list[str]) -> int:
         with self._lock:
@@ -408,15 +532,18 @@ class Store:
                 """
                 INSERT INTO proposals
                 (id, run_id, model, title, summary, rationale, risk, file, patch,
-                 score, status, self_evaluated, clean_before, evaluations_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 score, status, self_evaluated, clean_before, evaluations_json, created_at,
+                 decision, commit_sha)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     score = excluded.score,
                     status = excluded.status,
                     self_evaluated = excluded.self_evaluated,
                     clean_before = excluded.clean_before,
                     patch = excluded.patch,
-                    evaluations_json = excluded.evaluations_json
+                    evaluations_json = excluded.evaluations_json,
+                    decision = excluded.decision,
+                    commit_sha = excluded.commit_sha
                 """,
                 (
                     proposal.id,
@@ -434,6 +561,8 @@ class Store:
                     1 if proposal.clean_before else 0,
                     json.dumps(payload["evaluations"], ensure_ascii=False),
                     _now(),
+                    proposal.decision,
+                    proposal.commit_sha,
                 ),
             )
             self._db.commit()
@@ -444,7 +573,7 @@ class Store:
                 """
                 UPDATE proposals
                 SET patch = ?, score = ?, status = ?, clean_before = ?,
-                    evaluations_json = ?, self_evaluated = ?
+                    evaluations_json = ?, self_evaluated = ?, decision = ?, commit_sha = ?
                 WHERE id = ?
                 """,
                 (
@@ -454,6 +583,8 @@ class Store:
                     1 if proposal.clean_before else 0,
                     json.dumps([item.to_dict() for item in proposal.evaluations], ensure_ascii=False),
                     1 if proposal.self_evaluated else 0,
+                    proposal.decision,
+                    proposal.commit_sha,
                     proposal.id,
                 ),
             )
@@ -509,7 +640,7 @@ class Store:
         rows = self._db.execute(
             """
             SELECT id, model, title, summary, rationale, risk, file, patch, score,
-                   status, self_evaluated, clean_before, evaluations_json
+                   status, self_evaluated, clean_before, evaluations_json, decision, commit_sha
             FROM proposals WHERE run_id = ? ORDER BY score DESC
             """,
             (run_id,),
@@ -536,6 +667,8 @@ class Store:
                         "self_evaluated": bool(row["self_evaluated"]),
                         "clean_before": bool(row["clean_before"]),
                         "evaluations": evaluations,
+                        "decision": row["decision"],
+                        "commit_sha": row["commit_sha"],
                     }
                 )
             )
@@ -599,6 +732,90 @@ class Store:
                 tokens_per_second REAL NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS refine_runs (
+                id INTEGER PRIMARY KEY,
+                light_model TEXT NOT NULL,
+                heavy_model TEXT NOT NULL,
+                generate_seconds REAL NOT NULL,
+                evaluate_seconds REAL NOT NULL,
+                score REAL,
+                choice TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS prompt_templates (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL DEFAULT 'prompt'
+            );
+            CREATE TABLE IF NOT EXISTS model_roles (
+                role TEXT PRIMARY KEY,
+                model TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS prompt_versions (
+                id INTEGER PRIMARY KEY,
+                chain TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                original TEXT NOT NULL,
+                body TEXT NOT NULL,
+                score REAL,
+                model TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS activity (
+                id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                action TEXT NOT NULL,
+                model TEXT NOT NULL,
+                seconds REAL NOT NULL,
+                score REAL,
+                detail TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS update_dismissals (
+                current TEXT NOT NULL,
+                suggested TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (current, suggested)
+            );
+            CREATE TABLE IF NOT EXISTS advisor_stats (
+                model TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                samples INTEGER NOT NULL,
+                agreement REAL NOT NULL,
+                calibration REAL NOT NULL,
+                gold_samples INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (model, kind)
+            );
+            CREATE TABLE IF NOT EXISTS queue_items (
+                id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                extra TEXT NOT NULL DEFAULT '',
+                project TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                source_id TEXT NOT NULL DEFAULT '',
+                quality REAL NOT NULL,
+                safety REAL NOT NULL,
+                impact REAL NOT NULL,
+                risk REAL NOT NULL,
+                score REAL NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS local_revisions (
+                id INTEGER PRIMARY KEY,
+                project TEXT NOT NULL,
+                relpath TEXT NOT NULL,
+                before_text TEXT NOT NULL,
+                label TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS efficiency_samples (
                 id INTEGER PRIMARY KEY,
                 model TEXT NOT NULL,
@@ -615,7 +832,586 @@ class Store:
             """
         )
         self._migrate_model_stats()
+        self._migrate_proposals()
+        self._migrate_templates()
         self._db.commit()
+
+    def start_refine_run(
+        self,
+        *,
+        light_model: str,
+        heavy_model: str,
+        generate_seconds: float,
+        evaluate_seconds: float,
+        score: float | None,
+    ) -> int:
+        """Record a refinement round without the prompt text."""
+        with self._lock:
+            cursor = self._db.execute(
+                """
+                INSERT INTO refine_runs
+                (light_model, heavy_model, generate_seconds, evaluate_seconds, score, choice, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (light_model, heavy_model, generate_seconds, evaluate_seconds, score, _now()),
+            )
+            self._db.commit()
+            return int(cursor.lastrowid)
+
+    def finish_refine_run(self, run_id: int, choice: str) -> None:
+        if choice not in {"accepted", "rejected", "edited"}:
+            raise ValueError("choice must be accepted, rejected, or edited")
+        with self._lock:
+            self._db.execute(
+                "UPDATE refine_runs SET choice = ? WHERE id = ?",
+                (choice, run_id),
+            )
+            self._db.commit()
+
+    def refine_history(self, limit: int = 20) -> list[sqlite3.Row]:
+        with self._lock:
+            return list(
+                self._db.execute(
+                    """
+                    SELECT created_at, light_model, heavy_model, generate_seconds,
+                           evaluate_seconds, score, choice
+                    FROM refine_runs
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            )
+
+    def refine_averages(self) -> list[tuple[str, float, int, int]]:
+        """The light model's average, samples, and acceptances."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT light_model AS model,
+                       AVG(score) AS average,
+                       COUNT(score) AS samples,
+                       SUM(CASE WHEN choice IN ('accepted', 'edited') THEN 1 ELSE 0 END) AS accepted
+                FROM refine_runs
+                WHERE score IS NOT NULL
+                GROUP BY light_model
+                """
+            ).fetchall()
+        return [
+            (str(row["model"]), float(row["average"]), int(row["samples"]), int(row["accepted"] or 0))
+            for row in rows
+        ]
+
+    def set_model_role(self, role: str, model: str) -> None:
+        """Remember a default model for refine-light, refine-heavy, or code."""
+        if role not in {"refine-light", "refine-heavy", "code"}:
+            raise ValueError("role must be refine-light, refine-heavy, or code")
+        name = model.strip()
+        with self._lock:
+            if not name:
+                self._db.execute("DELETE FROM model_roles WHERE role = ?", (role,))
+            else:
+                self._db.execute(
+                    """
+                    INSERT INTO model_roles (role, model, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(role) DO UPDATE SET model = excluded.model, updated_at = excluded.updated_at
+                    """,
+                    (role, name, _now()),
+                )
+            self._db.commit()
+
+    def get_model_role(self, role: str) -> str:
+        with self._lock:
+            row = self._db.execute("SELECT model FROM model_roles WHERE role = ?", (role,)).fetchone()
+        return str(row["model"]) if row else ""
+
+    def model_roles(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._db.execute("SELECT role, model FROM model_roles").fetchall()
+        return {str(row["role"]): str(row["model"]) for row in rows}
+
+    def add_prompt_version(self, original: str, body: str, *, score: float | None, model: str) -> int:
+        """Store one refined prompt as the next version of the same original. Return the version number."""
+        from localrefine.secrets import has_secret
+
+        source = original.strip()
+        refined = body.strip()
+        if not source or not refined:
+            raise ValueError("a version needs the original and the refined text")
+        if has_secret(source) or has_secret(refined):
+            raise ValueError("the text looks like it contains a secret and will not be saved")
+        chain = _chain_id(source)
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(MAX(version), 0) AS version FROM prompt_versions WHERE chain = ?",
+                (chain,),
+            ).fetchone()
+            version = int(row["version"]) + 1
+            self._db.execute(
+                """
+                INSERT INTO prompt_versions
+                (chain, version, original, body, score, model, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (chain, version, source[:20_000], refined[:20_000], score, model[:80], _now()),
+            )
+            self._db.commit()
+        return version
+
+    def prompt_versions(self, original: str) -> list[tuple[int, str, float | None, str]]:
+        """version, body, score, model. Oldest first."""
+        chain = _chain_id(original.strip())
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT version, body, score, model
+                FROM prompt_versions
+                WHERE chain = ?
+                ORDER BY version
+                """,
+                (chain,),
+            ).fetchall()
+        return [
+            (int(row["version"]), str(row["body"]), None if row["score"] is None else float(row["score"]), str(row["model"]))
+            for row in rows
+        ]
+
+    def add_activity(
+        self,
+        action: str,
+        *,
+        model: str = "",
+        seconds: float = 0,
+        score: float | None = None,
+        detail: str = "",
+    ) -> None:
+        """One line for the what-happened log. Do not pass prompt or file text."""
+        with self._lock:
+            self._db.execute(
+                """
+                INSERT INTO activity (created_at, action, model, seconds, score, detail)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (_now(), action[:40], model[:80], max(0.0, seconds), score, detail[:120]),
+            )
+            self._db.commit()
+
+    def dismiss_update(self, current: str, suggested: str) -> None:
+        """Hide one offered pair. A different suggestion can still appear."""
+        pair = _update_pair(current, suggested)
+        if pair is None:
+            return
+        with self._lock:
+            self._db.execute(
+                """
+                INSERT INTO update_dismissals (current, suggested, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(current, suggested) DO NOTHING
+                """,
+                (pair[0], pair[1], _now()),
+            )
+            self._db.commit()
+
+    def record_advisor_panel(
+        self,
+        kind: str,
+        scores: dict[str, float],
+        *,
+        low: float | None = None,
+        high: float | None = None,
+    ) -> None:
+        """Update advisor agreement. A gold band also updates calibration."""
+        from localrefine.advisors import ADVISOR_PRIOR, calibration, panel_agreement
+
+        if kind not in {"code", "prompt", "general"}:
+            raise ValueError("advisor kind must be code, prompt, or general")
+        agreed = panel_agreement(scores)
+        if not agreed and low is None:
+            return
+        now = _now()
+        with self._lock:
+            for model, score in scores.items():
+                agreement = agreed.get(model)
+                if agreement is None and low is None:
+                    continue
+                row = self._db.execute(
+                    """
+                    SELECT samples, agreement, calibration, gold_samples
+                    FROM advisor_stats WHERE model = ? AND kind = ?
+                    """,
+                    (model, kind),
+                ).fetchone()
+                samples = 0 if row is None else int(row["samples"])
+                old_agreement = ADVISOR_PRIOR if row is None else float(row["agreement"])
+                old_calibration = 0.0 if row is None else float(row["calibration"])
+                gold_samples = 0 if row is None else int(row["gold_samples"])
+                if agreement is not None:
+                    if samples <= 0:
+                        old_agreement = agreement
+                    else:
+                        old_agreement = old_agreement * (1 - EMA_ALPHA) + agreement * EMA_ALPHA
+                    samples += 1
+                if low is not None and high is not None:
+                    hit = calibration(float(score), low, high)
+                    if gold_samples <= 0:
+                        old_calibration = hit
+                    else:
+                        old_calibration = old_calibration * (1 - EMA_ALPHA) + hit * EMA_ALPHA
+                    gold_samples += 1
+                self._db.execute(
+                    """
+                    INSERT INTO advisor_stats
+                    (model, kind, samples, agreement, calibration, gold_samples, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(model, kind) DO UPDATE SET
+                        samples = excluded.samples,
+                        agreement = excluded.agreement,
+                        calibration = excluded.calibration,
+                        gold_samples = excluded.gold_samples,
+                        updated_at = excluded.updated_at
+                    """,
+                    (model, kind, samples, old_agreement, old_calibration, gold_samples, now),
+                )
+            self._db.commit()
+
+    def advisor_rows(self) -> list[tuple[str, str, int, float, float, int]]:
+        """model, kind, samples, agreement, calibration, gold_samples."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT model, kind, samples, agreement, calibration, gold_samples
+                FROM advisor_stats
+                ORDER BY model ASC, kind ASC
+                """
+            ).fetchall()
+        return [
+            (
+                str(row["model"]),
+                str(row["kind"]),
+                int(row["samples"]),
+                float(row["agreement"]),
+                float(row["calibration"]),
+                int(row["gold_samples"]),
+            )
+            for row in rows
+        ]
+
+    def advisor_values(self, kind: str) -> dict[str, float]:
+        """Reliability used to pick an evaluator. Speed is applied by the caller."""
+        from localrefine.advisors import reliability
+
+        values: dict[str, float] = {}
+        fallback: dict[str, list[float]] = {}
+        for model, row_kind, samples, agreement, calibration_score, gold_samples in self.advisor_rows():
+            if samples <= 0 and gold_samples <= 0:
+                continue
+            score = reliability(agreement, calibration_score, gold_samples)
+            fallback.setdefault(model, []).append(score)
+            if row_kind == kind:
+                values[model] = score
+        for model, scores in fallback.items():
+            values.setdefault(model, sum(scores) / len(scores))
+        return values
+
+    def advisor_speeds(self) -> dict[str, float]:
+        """Mean tokens per second of evaluate calls. Generation speed is not included."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT model, AVG(tokens_per_second) AS tps
+                FROM model_calls
+                WHERE role = 'evaluate' AND tokens_per_second > 0
+                GROUP BY model
+                """
+            ).fetchall()
+        return {str(row["model"]): float(row["tps"]) for row in rows}
+
+    def enqueue(self, draft) -> int:
+        """Store a suggestion. The same open source id is updated instead of duplicated."""
+        from localrefine.queue import QueueDraft
+
+        if not isinstance(draft, QueueDraft):
+            raise TypeError("enqueue expects a QueueDraft")
+        now = _now()
+        with self._lock:
+            if draft.source_id:
+                existing = self._db.execute(
+                    """
+                    SELECT id FROM queue_items
+                    WHERE kind = ? AND source_id = ? AND status IN ('pending', 'edited')
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (draft.kind, draft.source_id[:80]),
+                ).fetchone()
+                if existing is not None:
+                    self._db.execute(
+                        """
+                        UPDATE queue_items
+                        SET title = ?, body = ?, extra = ?, project = ?, source = ?,
+                            quality = ?, safety = ?, impact = ?, risk = ?, score = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            draft.title[:120],
+                            draft.body[:20_000],
+                            draft.extra[:20_000],
+                            draft.project[:300],
+                            draft.source[:80],
+                            draft.quality,
+                            draft.safety,
+                            draft.impact,
+                            draft.risk,
+                            draft.score,
+                            now,
+                            int(existing["id"]),
+                        ),
+                    )
+                    self._db.commit()
+                    return int(existing["id"])
+            cursor = self._db.execute(
+                """
+                INSERT INTO queue_items
+                (kind, title, body, extra, project, source, source_id,
+                 quality, safety, impact, risk, score, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    draft.kind,
+                    draft.title[:120],
+                    draft.body[:20_000],
+                    draft.extra[:20_000],
+                    draft.project[:300],
+                    draft.source[:80],
+                    draft.source_id[:80],
+                    draft.quality,
+                    draft.safety,
+                    draft.impact,
+                    draft.risk,
+                    draft.score,
+                    now,
+                    now,
+                ),
+            )
+            self._db.commit()
+            return int(cursor.lastrowid)
+
+    def queue_items(self, *, include_closed: bool = False) -> list:
+        """Open suggestions, best score first. Closed items stay out unless asked for."""
+        from localrefine.queue import QueueItem
+
+        where = "" if include_closed else "WHERE status IN ('pending', 'edited')"
+        with self._lock:
+            rows = self._db.execute(
+                f"""
+                SELECT id, kind, title, body, extra, project, source, source_id,
+                       quality, safety, impact, risk, score, status
+                FROM queue_items
+                {where}
+                ORDER BY score DESC, id ASC
+                """
+            ).fetchall()
+        return [
+            QueueItem(
+                id=int(row["id"]),
+                kind=str(row["kind"]),
+                title=str(row["title"]),
+                body=str(row["body"]),
+                extra=str(row["extra"]),
+                project=str(row["project"]),
+                source=str(row["source"]),
+                source_id=str(row["source_id"]),
+                quality=float(row["quality"]),
+                safety=float(row["safety"]),
+                impact=float(row["impact"]),
+                risk=float(row["risk"]),
+                score=float(row["score"]),
+                status=str(row["status"]),
+            )
+            for row in rows
+        ]
+
+    def queue_get(self, item_id: int):
+        items = [item for item in self.queue_items(include_closed=True) if item.id == item_id]
+        return items[0] if items else None
+
+    def queue_update(self, item_id: int, *, status: str, body: str | None = None) -> None:
+        if status not in {"pending", "accepted", "rejected", "edited"}:
+            raise ValueError("status must be pending, accepted, rejected, or edited")
+        with self._lock:
+            if body is None:
+                self._db.execute(
+                    "UPDATE queue_items SET status = ?, updated_at = ? WHERE id = ?",
+                    (status, _now(), item_id),
+                )
+            else:
+                self._db.execute(
+                    "UPDATE queue_items SET status = ?, body = ?, updated_at = ? WHERE id = ?",
+                    (status, body[:20_000], _now(), item_id),
+                )
+            self._db.commit()
+
+    def queue_mark(self, source_id: str, status: str, *, body: str | None = None) -> None:
+        """Update the open item that came from this proposal, if there is one."""
+        if not source_id:
+            return
+        with self._lock:
+            row = self._db.execute(
+                """
+                SELECT id FROM queue_items
+                WHERE source_id = ? AND status IN ('pending', 'edited')
+                ORDER BY id DESC LIMIT 1
+                """,
+                (source_id,),
+            ).fetchone()
+        if row is None:
+            return
+        self.queue_update(int(row["id"]), status=status, body=body)
+
+    def update_hidden(self, current: str, suggested: str) -> bool:
+        pair = _update_pair(current, suggested)
+        if pair is None:
+            return False
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 AS found FROM update_dismissals WHERE current = ? AND suggested = ?",
+                pair,
+            ).fetchone()
+        return row is not None
+
+    def recent_activity(self, limit: int = 12) -> list[tuple[str, str, str, float, float | None, str]]:
+        """time, action, model, seconds, score, detail."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT created_at, action, model, seconds, score, detail
+                FROM activity
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            (
+                str(row["created_at"]),
+                str(row["action"]),
+                str(row["model"]),
+                float(row["seconds"]),
+                None if row["score"] is None else float(row["score"]),
+                str(row["detail"]),
+            )
+            for row in rows
+        ]
+
+    def save_template(self, title: str, body: str, *, kind: str = "prompt", favorite: bool = False) -> int:
+        from localrefine.secrets import has_secret
+
+        clean_title = title.strip()[:80]
+        clean_body = body.strip()
+        if not clean_title or not clean_body:
+            raise ValueError("a template needs a title and text")
+        if kind not in {"prompt", "routine"}:
+            raise ValueError("kind must be prompt or routine")
+        if has_secret(clean_title) or has_secret(clean_body):
+            raise ValueError("the text looks like it contains a secret and will not be saved")
+        with self._lock:
+            cursor = self._db.execute(
+                """
+                INSERT INTO prompt_templates (title, body, created_at, favorite, kind)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (clean_title, clean_body, _now(), 1 if favorite else 0, kind),
+            )
+            self._db.commit()
+            return int(cursor.lastrowid)
+
+    def list_templates(self) -> list[tuple[int, str, str]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, title, body FROM prompt_templates ORDER BY id DESC"
+            ).fetchall()
+        return [(int(row["id"]), str(row["title"]), str(row["body"])) for row in rows]
+
+    def search_library(self, query: str = "", *, favorites_only: bool = False) -> list[tuple[int, str, str, str, bool]]:
+        """id, title, text, kind, favorite."""
+        needle = query.strip().lower()
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT id, title, body, kind, favorite
+                FROM prompt_templates
+                ORDER BY favorite DESC, id DESC
+                """
+            ).fetchall()
+        found = []
+        for row in rows:
+            title = str(row["title"])
+            body = str(row["body"])
+            if needle and needle not in title.lower() and needle not in body.lower():
+                continue
+            favorite = bool(row["favorite"])
+            if favorites_only and not favorite:
+                continue
+            found.append((int(row["id"]), title, body, str(row["kind"]), favorite))
+        return found
+
+    def set_favorite(self, template_id: int, favorite: bool) -> None:
+        with self._lock:
+            self._db.execute(
+                "UPDATE prompt_templates SET favorite = ? WHERE id = ?",
+                (1 if favorite else 0, template_id),
+            )
+            self._db.commit()
+
+    def delete_template(self, template_id: int) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM prompt_templates WHERE id = ?", (template_id,))
+            self._db.commit()
+
+    def add_revision(self, project: str, relpath: str, before_text: str, label: str) -> int:
+        with self._lock:
+            cursor = self._db.execute(
+                """
+                INSERT INTO local_revisions (project, relpath, before_text, label, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (project, relpath, before_text, label, _now()),
+            )
+            self._db.commit()
+            return int(cursor.lastrowid)
+
+    def list_revisions(self, project: str, limit: int = 30) -> list[tuple[int, str, str, str]]:
+        """id, path, title, time."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT id, relpath, label, created_at
+                FROM local_revisions
+                WHERE project = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (project, limit),
+            ).fetchall()
+        return [(int(row["id"]), str(row["relpath"]), str(row["label"]), str(row["created_at"])) for row in rows]
+
+    def get_revision(self, revision_id: int) -> tuple[str, str, str, str] | None:
+        """project, path, previous text, title."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT project, relpath, before_text, label FROM local_revisions WHERE id = ?",
+                (revision_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["project"]), str(row["relpath"]), str(row["before_text"]), str(row["label"])
+
+    def _migrate_templates(self) -> None:
+        columns = {str(row[1]) for row in self._db.execute("PRAGMA table_info(prompt_templates)")}
+        if "favorite" not in columns:
+            self._db.execute("ALTER TABLE prompt_templates ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
+        if "kind" not in columns:
+            self._db.execute("ALTER TABLE prompt_templates ADD COLUMN kind TEXT NOT NULL DEFAULT 'prompt'")
 
     def _ensure_model(self, model: str) -> None:
         self._db.execute(
@@ -629,7 +1425,7 @@ class Store:
         )
 
     def _migrate_model_stats(self) -> None:
-        """Vanha kanta saa nopeussarakkeet. Uusi asennus saa ne jo CREATE-lauseessa."""
+        """An old database gets the speed columns. A new install already has them in the CREATE statement."""
         columns = {
             str(row[1]) for row in self._db.execute("PRAGMA table_info(model_stats)")
         }
@@ -640,10 +1436,20 @@ class Store:
             "total_output_tokens": "INTEGER NOT NULL DEFAULT 0",
             "ema_tps": "REAL NOT NULL DEFAULT 0",
             "speed_samples": "INTEGER NOT NULL DEFAULT 0",
+            "patch_successes": "INTEGER NOT NULL DEFAULT 0",
+            "test_passes": "INTEGER NOT NULL DEFAULT 0",
+            "test_failures": "INTEGER NOT NULL DEFAULT 0",
         }
         for name, typedef in additions.items():
             if name not in columns:
                 self._db.execute(f"ALTER TABLE model_stats ADD COLUMN {name} {typedef}")
+
+    def _migrate_proposals(self) -> None:
+        columns = {str(row[1]) for row in self._db.execute("PRAGMA table_info(proposals)")}
+        if "decision" not in columns:
+            self._db.execute("ALTER TABLE proposals ADD COLUMN decision TEXT NOT NULL DEFAULT ''")
+        if "commit_sha" not in columns:
+            self._db.execute("ALTER TABLE proposals ADD COLUMN commit_sha TEXT NOT NULL DEFAULT ''")
 
 
 def _ema(stats: dict[str, ModelStat], name: str) -> float:
@@ -668,6 +1474,9 @@ def _stat_from_row(row: sqlite3.Row) -> ModelStat:
         total_output_tokens=int(row["total_output_tokens"]),
         ema_tps=float(row["ema_tps"]),
         speed_samples=int(row["speed_samples"]),
+        patch_successes=int(row["patch_successes"]),
+        test_passes=int(row["test_passes"]),
+        test_failures=int(row["test_failures"]),
     )
 
 
@@ -688,3 +1497,15 @@ def _point_from_row(row: sqlite3.Row) -> EfficiencyPoint:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _chain_id(original: str) -> str:
+    return hashlib.sha256(original.encode("utf-8")).hexdigest()[:16]
+
+
+def _update_pair(current: str, suggested: str) -> tuple[str, str] | None:
+    current_name = current.strip()[:80]
+    suggested_name = suggested.strip()[:80]
+    if not current_name or not suggested_name or current_name == suggested_name:
+        return None
+    return current_name, suggested_name
