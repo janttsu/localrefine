@@ -1,0 +1,46 @@
+# LocalRefine. Kopioi tiedosto joko tähän:
+#   ~/.config/localrefine/config.toml
+# tai projektin juureen nimellä localrefine.toml.
+# OLLAMA_HOST-ympäristömuuttuja voittaa tämän tiedoston osoitteen.
+
+[ollama]
+# Tyhjä base_url = http://127.0.0.1:11434
+base_url = ""
+timeout_seconds = 600
+temperature = 0.2
+# 0 = älä lähetä num_ctxä. Monen tagin konteksti on leivottu malliin,
+# ja liian suuri arvo voi ajaa pienen näytönohjaimen muistin yli.
+num_ctx = 0
+num_predict = 1024
+# Ajattelu pois: vastaus on JSON ja kutsu pysyy lyhyempänä.
+think = false
+
+[models]
+# Tagien pitää täsmätä `ollama list` -tulokseen. Puuttuvat ohitetaan.
+light = ["qwen2.5-coder:7b"]
+heavy = ["qwen2.5-coder:14b"]
+
+[run]
+# Automaattivalinta käyttää vähintään kahta mallia, jos ne on asennettu,
+# jotta ristiinarviointi on mahdollinen.
+generators = 2
+explore_rate = 0.35
+min_score = 0.65
+max_proposals_per_model = 3
+max_files = 40
+max_file_bytes = 40000
+max_total_bytes = 160000
+
+[benchmark]
+# Tyhjä lista = light + heavy, enintään max_models kappaletta.
+models = []
+max_models = 3
+num_predict = 800
+
+[storage]
+# Tyhjä = ~/.local/share/localrefine/localrefine.sqlite
+db_path = ""
+
+[projects]
+roots = ["~"]
+known = ["example-app", "demo-service", "test-project"]
