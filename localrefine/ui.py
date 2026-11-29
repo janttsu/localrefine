@@ -1137,6 +1137,7 @@ class ModelsScreen(Screen):
             yield Button("Favorite for review", id="fav-review")
             yield Button("Favorite for code", id="fav-code")
             yield Button("Score advisors", id="score-advisors")
+            yield Button("Compare contexts", id="compare-contexts")
         yield Static("", id="modeldetail", classes="muted")
         with Horizontal(id="update-row", classes="actions"):
             yield Static("", id="update-offer")
@@ -1305,6 +1306,8 @@ class ModelsScreen(Screen):
             self._favorite("code")
         elif button == "score-advisors":
             self._score_advisors()
+        elif button == "compare-contexts":
+            self._compare_contexts()
         elif button == "update-yes":
             self._accept_update()
         elif button == "update-no":
@@ -1367,6 +1370,64 @@ class ModelsScreen(Screen):
         if not bits:
             return ""
         return "advisor " + ", ".join(bits)
+
+    def _compare_contexts(self) -> None:
+        from localrefine.contexts import family_members
+
+        name = self._selected_name()
+        if not name:
+            self.notify("Select a model first", severity="warning")
+            return
+        try:
+            installed = self.forge.client.list_models()  # type: ignore[attr-defined]
+        except Exception as exc:
+            self.notify(str(exc), severity="error")
+            return
+        members = family_members(installed, name)
+        if len(members) < 2:
+            self.notify("This model has only one context size installed", severity="warning")
+            return
+        reviewer = ""
+        for candidate in self.forge.settings.heavy_models:
+            if candidate in installed and candidate not in members:
+                reviewer = candidate
+                break
+        if not self.forge.begin_job():
+            return
+        self.notify(f"Comparing {len(members)} context sizes")
+        self.run_worker(
+            lambda: self._compare_contexts_work(members, reviewer),
+            thread=True,
+            group="contexts",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    def _compare_contexts_work(self, models: list[str], reviewer: str) -> None:
+        from localrefine.contexts import ContextRow, recommend, run_context_bench
+
+        try:
+            warnings = run_context_bench(
+                self.forge.client,  # type: ignore[attr-defined]
+                self.forge.settings,
+                self.forge.store,
+                models,
+                reviewer=reviewer,
+            )
+        except Exception as exc:
+            self.app.call_from_thread(self._contexts_done, str(exc), True)
+            return
+        rows = [
+            ContextRow(family, model, tokens, ok, score, tok_s, seconds)
+            for family, model, tokens, ok, score, tok_s, seconds in self.forge.store.context_rows()
+            if model in set(models)
+        ]
+        message = recommend(rows) if rows else (warnings[0] if warnings else "No context result")
+        self.app.call_from_thread(self._contexts_done, message, False)
+
+    def _contexts_done(self, message: str, failed: bool) -> None:
+        self.forge.end_job()
+        self.notify(message, severity="error" if failed else "information", timeout=10)
 
     def _score_advisors(self) -> None:
         installed = []

@@ -117,7 +117,8 @@ def _parser() -> argparse.ArgumentParser:
         "contexts",
         help="compare context sizes of one model family",
     )
-    contexts.add_argument("--models", "-m", nargs="+", required=True)
+    contexts.add_argument("--models", "-m", nargs="*")
+    contexts.add_argument("--family", default="", help="compare every installed tag in this family")
     contexts.add_argument("--reviewer", default="")
 
     show = sub.add_parser("show", help="show the project's latest saved run")
@@ -547,7 +548,14 @@ def _cmd_advisors(args: argparse.Namespace, settings: Settings, client: OllamaCl
 
 def _cmd_contexts(args: argparse.Namespace, settings: Settings, client: OllamaClient, store: Store) -> int:
     """Compare context tags. A finished row is kept, so the run can be repeated."""
-    from localrefine.contexts import ContextRow, format_context_table, run_context_bench
+    from localrefine.contexts import ContextRow, family_members, format_context_table, run_context_bench
+
+    models = list(args.models or [])
+    if args.family:
+        models = family_members(client.list_models(), args.family)
+    if len(models) < 1:
+        print("name at least one model, or a --family that is installed", file=sys.stderr)
+        return 2
 
     def progress(message: str, step: int | None = None, total: int | None = None) -> None:
         print(message, file=sys.stderr)
@@ -556,7 +564,7 @@ def _cmd_contexts(args: argparse.Namespace, settings: Settings, client: OllamaCl
         client,
         settings,
         store,
-        list(args.models),
+        models,
         reviewer=args.reviewer,
         progress=progress,
     )
@@ -574,8 +582,8 @@ def _cmd_contexts(args: argparse.Namespace, settings: Settings, client: OllamaCl
         )
         for family, model, tokens, ok, score, tok_s, seconds in store.context_rows()
     ]
-    chosen = set(args.models)
-    lines = format_context_table([row for row in rows if row.model in chosen])
+    wanted = set(models)
+    lines = format_context_table([row for row in rows if row.model in wanted])
     if not lines:
         print("No context results yet.")
         return 1 if warnings else 0

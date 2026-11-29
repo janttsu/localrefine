@@ -39,6 +39,13 @@ def context_tokens(name: str) -> int | None:
     return int(found[-1]) * 1024
 
 
+def family_members(names: list[str], selected: str) -> list[str]:
+    """Installed tags that share a context family, smallest window first."""
+    family = family_name(selected)
+    members = [name for name in names if family_name(name) == family]
+    return sorted(members, key=lambda name: (context_tokens(name) or 0, name))
+
+
 def family_name(name: str) -> str:
     """Group `demo:14b-128k` with `demo:14b`."""
     base, sep, tag = name.partition(":")

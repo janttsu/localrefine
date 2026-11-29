@@ -10,7 +10,14 @@ from pathlib import Path
 os.environ.setdefault("LOCALREFINE_NO_MACHINE", "1")
 os.environ.setdefault("LOCALREFINE_NO_UPDATES", "1")
 
-from localrefine.contexts import ContextRow, context_summaries, context_tokens, family_name, recommend
+from localrefine.contexts import (
+    ContextRow,
+    context_summaries,
+    context_tokens,
+    family_members,
+    family_name,
+    recommend,
+)
 from localrefine.paint import result_mark, score_mark, status_mark
 from localrefine.store import Store
 
@@ -22,6 +29,11 @@ class ContextMathTests(unittest.TestCase):
         self.assertIsNone(context_tokens("demo:14b"))
         self.assertEqual(family_name("demo:14b-128k"), "demo:14b")
         self.assertEqual(family_name("demo:14b-coding-96k"), "demo:14b-coding")
+        members = family_members(
+            ["demo:14b-128k", "other:7b", "demo:14b", "demo:14b-32k"],
+            "demo:14b-128k",
+        )
+        self.assertEqual(members, ["demo:14b", "demo:14b-32k", "demo:14b-128k"])
         small = ContextRow("demo:14b", "demo:14b-8k", 8192, True, 0.70, 40, 10)
         large = ContextRow("demo:14b", "demo:14b-128k", 131072, True, 0.90, 18, 30)
         self.assertIn("demo:14b-128k", recommend([small, large]))
