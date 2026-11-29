@@ -261,8 +261,13 @@ def run_benchmark(
             elif produced[model] == 0:
                 score = FORMAT_FAILURE_SCORE
             else:
-                score = 0.0
-                store.record_outcome(model, None, won=False)
+                # The model did write a proposal. A missing score means the evaluator
+                # failed, so a 0 would punish the author for the partner's reply.
+                report.warnings.append(f"{task.id} / {model}: no score, the evaluation was not usable")
+                for proposal in proposals:
+                    if proposal.model == model:
+                        store.save_proposal(report.run_id, proposal)
+                continue
             count = sum(1 for item in proposals if item.model == model)
             report.rows.append(BenchRow(task.id, model, score, count))
             store.add_benchmark_row(report.run_id, task.id, model, score, count)

@@ -172,6 +172,9 @@ def build_eval_prompt(task: str, proposal: Proposal, original: str, rubric: str 
         "",
         "Patch:",
         proposal.patch[:12_000],
+        "",
+        "A line that starts with '-' is removed code. A line that starts with '+' is the new code. "
+        "Score the new code, not the removed lines.",
     ]
     if rubric.strip():
         lines.extend(["", "Scoring guide:", rubric.strip()])
@@ -181,7 +184,8 @@ def build_eval_prompt(task: str, proposal: Proposal, original: str, rubric: str 
             "Return only JSON:",
             '{"correctness":0,"safety":0,"usefulness":0,"clarity":0,"notes":"short note"}',
             "",
-            "Scores are integers from 0 to 10.",
+            "Scores are integers from 0 to 10. Do not copy the example.",
+            "All zeros with the note \"short note\" is not a score.",
             "correctness: whether the change fixes the task and other behavior is preserved.",
             "safety: no security regression and no dangerous deletion.",
             "usefulness: whether the change is needed for the task.",
@@ -196,7 +200,7 @@ def parse_evaluation(payload: Any, evaluator: str) -> Evaluation:
     if not isinstance(payload, dict):
         raise ValueError("evaluation was not a JSON object")
     notes = str(payload.get("notes") or "")[:500]
-    return Evaluation(
+    evaluation = Evaluation(
         evaluator=evaluator,
         correctness=_dim(payload, "correctness"),
         safety=_dim(payload, "safety"),
@@ -204,6 +208,20 @@ def parse_evaluation(payload: Any, evaluator: str) -> Evaluation:
         clarity=_dim(payload, "clarity"),
         notes=notes,
     )
+    if _copied_example(evaluation):
+        raise ValueError("evaluation copied the example scores")
+    return evaluation
+
+
+def _copied_example(evaluation: Evaluation) -> bool:
+    """The prompt's sample JSON, which some models return unchanged."""
+    zeros = (
+        evaluation.correctness == 0
+        and evaluation.safety == 0
+        and evaluation.usefulness == 0
+        and evaluation.clarity == 0
+    )
+    return zeros and evaluation.notes.strip().lower() == "short note"
 
 
 def finalize_score(proposal: Proposal) -> None:

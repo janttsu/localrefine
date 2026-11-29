@@ -30,7 +30,7 @@ from localrefine.ollama import ChatResult, OllamaError, chat_result
 from localrefine.patches import PatchError, accept_proposal, apply_patch, commit_accepted
 from localrefine.pipeline import RolePlan, improve_project
 from localrefine.store import ModelStat, Store, choose_models, sparkline
-from localrefine.validator import combined_score, good_proposals
+from localrefine.validator import combined_score, good_proposals, parse_evaluation
 from localrefine.analyzer import Proposal
 
 
@@ -443,6 +443,56 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(stat.samples, 1)
             self.assertEqual(stat.wins, 1)
             self.assertEqual(stat.generations, 1)
+            store.close()
+
+    def test_a_copied_evaluation_does_not_zero_the_author(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            parse_evaluation(
+                {
+                    "correctness": 0,
+                    "safety": 0,
+                    "usefulness": 0,
+                    "clarity": 0,
+                    "notes": "short note",
+                },
+                "demo:7b",
+            )
+        self.assertIn("copied the example", str(caught.exception))
+        real_zero = parse_evaluation(
+            {
+                "correctness": 0,
+                "safety": 0,
+                "usefulness": 0,
+                "clarity": 0,
+                "notes": "the patch is empty",
+            },
+            "demo:7b",
+        )
+        self.assertEqual(real_zero.correctness, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            client = ScriptedClient(
+                [
+                    _proposal_json("Author", "stats.py"),
+                    _proposal_json("Partner", "stats.py"),
+                    _eval_json(0, 0, 0, 0, notes="short note"),
+                    _eval_json(8, 9, 8, 8),
+                ]
+            )
+            report = run_benchmark(
+                client,
+                _settings(Path(tmp)),
+                store,
+                models=["model-a", "model-b"],
+                tasks=builtin_tasks()[:1],
+            )
+            scores = {row.model: row.score for row in report.rows}
+            self.assertNotIn("model-a", scores)
+            self.assertGreater(scores["model-b"], 0.5)
+            self.assertTrue(any("copied the example" in warning for warning in report.warnings))
+            self.assertTrue(any("not usable" in warning for warning in report.warnings))
+            author = store.stats_map().get("model-a")
+            self.assertTrue(author is None or author.samples == 0)
             store.close()
 
     def test_a_markdown_diff_is_recovered_and_an_empty_list_is_not_a_failure(self) -> None:
