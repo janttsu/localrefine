@@ -497,7 +497,8 @@ def build_generation_prompt(task: str, files: list[SourceFile], repo_map: str = 
             "- Do not invent new features or refactor on the side if the task does not ask for that.",
             "- Keep the change small.",
             "- Do not include secrets, keys, or credentials.",
-            "- Each proposal's patch is a unified diff (--- a/path and +++ b/path).",
+            "- Each proposal's patch is a unified diff with ---, +++ and a @@ hunk.",
+            "- The words \"unified diff\" are not a patch. Do not copy the example.",
             "- Paths are relative to the project root.",
             "- Title, summary, and rationale in English. Code stays in the project's language.",
             "- If there is no safe improvement, return an empty list.",
@@ -528,7 +529,7 @@ def proposals_from_diff_text(
     for chunk in chunks:
         patch = chunk.strip()
         rel = _rel_from_patch(patch)
-        if not patch or not rel or rel not in originals:
+        if not patch or not rel or rel not in originals or not is_unified_diff(patch):
             continue
         proposals.append(
             Proposal(
@@ -565,9 +566,12 @@ def parse_proposals(
         raise ValueError("JSON was not a proposal list")
 
     proposals: list[Proposal] = []
+    dicts = 0
+    rejected_diff = 0
     for item in items:
         if not isinstance(item, dict):
             continue
+        dicts += 1
         title = _text(item, "title") or "Proposal"
         summary = _text(item, "summary")
         rationale = _text(item, "rationale")
@@ -579,11 +583,20 @@ def parse_proposals(
             rel = _rel_from_patch(patch)
         if not patch and replacement and rel and rel in originals:
             patch = unified_from_full(rel, originals[rel], replacement)
-        elif patch and rel and "@@" not in patch and not patch.lstrip().startswith("---"):
+        elif (
+            patch
+            and rel
+            and "@@" not in patch
+            and not patch.lstrip().startswith("---")
+            and not _placeholder_patch(patch)
+        ):
             original = originals.get(rel)
             if original is not None:
                 patch = unified_from_full(rel, original, patch)
         if not patch.strip() or not rel:
+            continue
+        if not is_unified_diff(patch):
+            rejected_diff += 1
             continue
         if len(patch) > 200_000:
             patch = patch[:200_000]
@@ -601,7 +614,28 @@ def parse_proposals(
         )
         if len(proposals) >= limit:
             break
+    if not proposals and dicts and rejected_diff == dicts:
+        raise ValueError("reply had no unified diff")
     return proposals
+
+
+def _placeholder_patch(patch: str) -> bool:
+    """The prompt's example text, which some models copy instead of a diff."""
+    return patch.strip().lower() in {"unified diff", "diff", "patch"}
+
+
+def is_unified_diff(patch: str) -> bool:
+    """A unified diff has a file header and at least one @@ hunk."""
+    has_header = False
+    has_hunk = False
+    for line in patch.splitlines():
+        if line.startswith("--- ") or line.startswith("diff --git "):
+            has_header = True
+        elif line.startswith("@@"):
+            has_hunk = True
+        if has_header and has_hunk:
+            return True
+    return False
 
 
 def unified_from_full(rel: str, old: str, new: str) -> str:

@@ -539,6 +539,81 @@ class BenchmarkTests(unittest.TestCase):
             self.assertIn("token limit (200)", str(project_error.exception))
             store.close()
 
+    def test_a_schema_echo_is_not_scored_as_zero(self) -> None:
+        files = [SourceFile("app.py", "old\n", "python")]
+        echo = json.dumps(
+            {
+                "proposals": [
+                    {
+                        "title": "Proposal",
+                        "summary": "",
+                        "rationale": "",
+                        "risk": "low",
+                        "file": "rel/path",
+                        "patch": "unified diff",
+                    }
+                ]
+            }
+        )
+        normal = json.dumps(
+            {
+                "proposals": [
+                    {
+                        "title": "Not unified",
+                        "file": "app.py",
+                        "patch": "--- 1,2c1,2\n-old\n+new\n",
+                    }
+                ]
+            }
+        )
+        kwargs = {
+            "temperature": 0.2,
+            "num_predict": 200,
+            "num_ctx": 2048,
+            "think": False,
+            "limit": 1,
+        }
+        with self.assertRaises(ValueError) as caught:
+            generate_proposals(ScriptedClient([echo], models=["demo:7b"]), "demo:7b", "Fix it.", files, **kwargs)
+        self.assertIn("no unified diff", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            generate_proposals(ScriptedClient([normal], models=["demo:7b"]), "demo:7b", "Fix it.", files, **kwargs)
+        self.assertIn("no unified diff", str(caught.exception))
+        whole = json.dumps(
+            {"proposals": [{"title": "Rewrite", "file": "app.py", "patch": "new\n"}]}
+        )
+        made = generate_proposals(
+            ScriptedClient([whole], models=["demo:7b"]),
+            "demo:7b",
+            "Fix it.",
+            files,
+            **kwargs,
+        )
+        self.assertEqual(made[0].file, "app.py")
+        self.assertIn("@@", made[0].patch)
+        self.assertIn("+new", made[0].patch)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("old\n", encoding="utf-8")
+            store = Store(root / "db.sqlite")
+            settings = _settings(root)
+            settings.light_models = ["demo:7b"]
+            settings.heavy_models = ["demo:7b"]
+            with self.assertRaises(ProjectError) as project_error:
+                improve_project(
+                    client=ScriptedClient([echo], models=["demo:7b"]),
+                    settings=settings,
+                    store=store,
+                    project=root,
+                    task="Find one small bug.",
+                    models=["demo:7b"],
+                )
+            self.assertIn("no unified diff", str(project_error.exception))
+            stat = store.stats_map()["demo:7b"]
+            self.assertEqual(stat.samples, 1)
+            self.assertAlmostEqual(stat.ema_score, 0.15)
+            store.close()
+
 
 class RetryTests(unittest.TestCase):
     def test_a_dropped_connection_is_retried(self) -> None:
