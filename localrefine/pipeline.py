@@ -165,7 +165,7 @@ def improve_project(
         store.record_outcome(model, None, won=False, generated=1)
 
     if not result.proposals:
-        detail = "; ".join(result.warnings[-3:])
+        detail = _failure_detail(result.warnings)
         raise ProjectError(f"no model produced a proposal. {detail}"[:500])
 
     eval_warnings = cross_evaluate(
@@ -317,6 +317,18 @@ def _queue_code(store: Store, result: RunResult) -> None:
             store.enqueue(code_item(proposal, project=project))
         except ValueError:
             result.warnings.append("a proposal was not queued because it looks like a secret")
+
+
+def _failure_detail(warnings: list[str]) -> str:
+    """Last few warnings. A token-limit note stays at the front so the 500-character cap keeps it."""
+    chosen = list(warnings[-3:])
+    for item in reversed(warnings):
+        if "token limit" not in item:
+            continue
+        others = [other for other in chosen if other != item]
+        chosen = [item, *others[:2]]
+        break
+    return "; ".join(chosen)
 
 
 def explain_decision(proposal: Proposal, min_score: float) -> str:

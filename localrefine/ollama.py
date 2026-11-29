@@ -47,6 +47,8 @@ class ChatResult:
     eval_seconds: float
     total_seconds: float
     tokens_per_second: float
+    # True when Ollama stopped because num_predict was reached (done_reason "length").
+    truncated: bool = False
 
 
 CallObserver = Callable[[str, str, ChatResult], None]
@@ -67,6 +69,7 @@ def chat_result(content: str, body: dict[str, Any], wall_seconds: float) -> Chat
         tokens_per_second = output_tokens / wall_seconds
     else:
         tokens_per_second = 0.0
+    truncated = str(body.get("done_reason") or "").lower() == "length"
     return ChatResult(
         content=content,
         wall_seconds=max(0.0, wall_seconds),
@@ -76,6 +79,7 @@ def chat_result(content: str, body: dict[str, Any], wall_seconds: float) -> Chat
         eval_seconds=eval_seconds,
         total_seconds=max(0.0, total_seconds),
         tokens_per_second=tokens_per_second,
+        truncated=truncated,
     )
 
 

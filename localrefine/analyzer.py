@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from localrefine.config import Settings
-from localrefine.ollama import CallObserver, ChatClient
+from localrefine.ollama import CallObserver, ChatClient, ChatResult
 
 
 class ProjectError(Exception):
@@ -371,7 +371,7 @@ def generate_proposals(
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": build_generation_prompt(task, files, repo_map)},
     ]
-    raw = _complete(
+    first = _complete(
         client,
         model,
         messages,
@@ -382,21 +382,18 @@ def generate_proposals(
         num_ctx=num_ctx,
         think=think,
     )
+    raw = first.content
+    cut_off = _hit_token_limit(first, num_predict)
     try:
         payload = extract_json(raw)
-    except ValueError:
+    except ValueError as first_error:
         repair = messages + [
             {"role": "assistant", "content": raw[:4000]},
-            {
-                "role": "user",
-                "content": (
-                    "Your reply was not JSON only. "
-                    "Return the same content again as a JSON object only, without markdown."
-                ),
-            },
+            {"role": "user", "content": _repair_prompt(cut_off, num_predict)},
         ]
+        second = first
         try:
-            raw = _complete(
+            second = _complete(
                 client,
                 model,
                 repair,
@@ -407,13 +404,42 @@ def generate_proposals(
                 num_ctx=num_ctx,
                 think=think,
             )
+            raw = second.content
             payload = extract_json(raw)
         except ValueError:
             recovered = proposals_from_diff_text(raw, model, by_rel, limit)
             if not recovered:
-                raise
-            return recovered
+                recovered = proposals_from_diff_text(first.content, model, by_rel, limit)
+            if recovered:
+                return recovered
+            if cut_off or _hit_token_limit(second, num_predict):
+                raise ValueError(
+                    f"reply was cut off at the token limit ({num_predict}). "
+                    "Raise num_predict or ask for a smaller change."
+                ) from first_error
+            raise
     return parse_proposals(payload, model, by_rel, limit=limit)
+
+
+def _hit_token_limit(result: ChatResult, num_predict: int) -> bool:
+    """True when the reply stopped because the output budget was used up."""
+    if result.truncated:
+        return True
+    return num_predict > 0 and result.output_tokens >= num_predict
+
+
+def _repair_prompt(cut_off: bool, num_predict: int) -> str:
+    """The second ask. A cut-off reply will not fit if it is repeated as-is."""
+    if cut_off:
+        return (
+            "The previous reply was cut off at the token limit "
+            f"({num_predict}). Return one shorter proposal as JSON only, "
+            "with a minimal unified diff. No markdown and no explanation."
+        )
+    return (
+        "Your reply was not JSON only. "
+        "Return the same content again as a JSON object only, without markdown."
+    )
 
 
 def _complete(
@@ -427,7 +453,7 @@ def _complete(
     num_predict: int,
     num_ctx: int,
     think: bool,
-) -> str:
+) -> ChatResult:
     """Call the model and report the duration immediately, even if JSON later fails."""
     result = client.chat(
         model,
@@ -439,7 +465,7 @@ def _complete(
     )
     if on_call is not None:
         on_call(model, role, result)
-    return result.content
+    return result
 
 
 SYSTEM_PROMPT = (

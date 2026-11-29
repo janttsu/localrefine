@@ -28,18 +28,25 @@ from localrefine.config import (
 )
 from localrefine.ollama import ChatResult, OllamaError, chat_result
 from localrefine.patches import PatchError, accept_proposal, apply_patch, commit_accepted
-from localrefine.pipeline import improve_project
+from localrefine.pipeline import RolePlan, improve_project
 from localrefine.store import ModelStat, Store, choose_models, sparkline
 from localrefine.validator import combined_score, good_proposals
 from localrefine.analyzer import Proposal
 
 
 class ScriptedClient:
-    def __init__(self, replies: list[str], models: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        replies: list[str],
+        models: list[str] | None = None,
+        gen_tokens: list[int] | None = None,
+    ) -> None:
         self.replies = list(replies)
         self.base_url = "http://127.0.0.1:11434"
         self.calls: list[str] = []
         self.kinds: list[str] = []
+        self.prompts: list[str] = []
+        self.gen_tokens = list(gen_tokens or [])
         self._models = models or ["model-a", "model-b"]
 
     def health(self) -> str:
@@ -50,6 +57,7 @@ class ScriptedClient:
 
     def chat(self, model: str, messages: list[dict[str, str]], **kwargs) -> str:
         content = messages[-1]["content"]
+        self.prompts.append(content)
         self.calls.append(model)
         kind = "eval" if "Evaluate another model" in content else "gen"
         self.kinds.append(kind)
@@ -57,7 +65,8 @@ class ScriptedClient:
             raise OllamaError("script ended")
         text = self.replies.pop(0)
         if kind == "gen":
-            return _timed(text, wall_seconds=1.5, output_tokens=30, eval_seconds=1.0, tokens_per_second=30)
+            tokens = self.gen_tokens.pop(0) if self.gen_tokens else 30
+            return _timed(text, wall_seconds=1.5, output_tokens=tokens, eval_seconds=1.0, tokens_per_second=30)
         return _timed(text, wall_seconds=0.4, output_tokens=12, eval_seconds=0.2, tokens_per_second=60)
 
 
@@ -471,6 +480,65 @@ class BenchmarkTests(unittest.TestCase):
             self.assertTrue(stat is None or stat.samples == 0)
             store.close()
 
+    def test_a_cut_off_reply_asks_for_a_shorter_proposal(self) -> None:
+        files = [SourceFile("app.py", "old\n", "python")]
+        client = ScriptedClient(
+            ['{"proposals":[{"title":"too long"', _proposal_json("Shorter")],
+            models=["demo:7b"],
+            gen_tokens=[200, 40],
+        )
+        made = generate_proposals(
+            client,
+            "demo:7b",
+            "Fix the return value.",
+            files,
+            temperature=0.2,
+            num_predict=200,
+            num_ctx=2048,
+            think=False,
+            limit=1,
+        )
+        self.assertEqual(made[0].title, "Shorter")
+        self.assertIn("cut off at the token limit", client.prompts[1])
+        self.assertNotIn("same content", client.prompts[1])
+        again = ScriptedClient(["{", "{"], models=["demo:7b"], gen_tokens=[200, 200])
+        with self.assertRaises(ValueError) as caught:
+            generate_proposals(
+                again,
+                "demo:7b",
+                "Fix the return value.",
+                files,
+                temperature=0.2,
+                num_predict=200,
+                num_ctx=2048,
+                think=False,
+                limit=1,
+            )
+        self.assertIn("token limit (200)", str(caught.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("old\n", encoding="utf-8")
+            store = Store(root / "db.sqlite")
+            loud = "generator demo:7b: " + ("history " * 80)
+            failing = ScriptedClient(["{", "{"], models=["demo:7b"], gen_tokens=[200, 200])
+            settings = _settings(root)
+            settings.num_predict = 200
+            settings.light_models = ["demo:7b"]
+            settings.heavy_models = ["demo:7b"]
+            with mock.patch("localrefine.pipeline.plan_roles") as planned:
+                planned.return_value = RolePlan(["demo:7b"], ["demo:7b"], [loud, loud, loud])
+                with self.assertRaises(ProjectError) as project_error:
+                    improve_project(
+                        client=failing,
+                        settings=settings,
+                        store=store,
+                        project=root,
+                        task="Find one small bug.",
+                        models=["demo:7b"],
+                    )
+            self.assertIn("token limit (200)", str(project_error.exception))
+            store.close()
+
 
 class RetryTests(unittest.TestCase):
     def test_a_dropped_connection_is_retried(self) -> None:
@@ -509,6 +577,11 @@ class TimingTests(unittest.TestCase):
         self.assertAlmostEqual(result.tokens_per_second, 20.0)
         self.assertAlmostEqual(result.wall_seconds, 3.4)
         self.assertEqual(result.output_tokens, 40)
+        self.assertFalse(result.truncated)
+        cut = chat_result("partial", {"eval_count": 512, "done_reason": "length"}, wall_seconds=1.0)
+        self.assertTrue(cut.truncated)
+        stopped = chat_result("done", {"eval_count": 12, "done_reason": "stop"}, wall_seconds=1.0)
+        self.assertFalse(stopped.truncated)
 
     def test_yield_uses_quality_and_generation_time(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

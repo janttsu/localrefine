@@ -115,7 +115,7 @@ def evaluate_one(
         },
     ]
     # The evaluation is short JSON. Keep the temperature low so scores stay steadier.
-    raw = _complete(
+    first = _complete(
         client,
         evaluator,
         messages,
@@ -126,6 +126,7 @@ def evaluate_one(
         num_ctx=num_ctx,
         think=think,
     )
+    raw = first.content
     try:
         payload = extract_json(raw)
     except ValueError:
@@ -136,7 +137,7 @@ def evaluate_one(
                 "content": "Return only a JSON object with the fields correctness, safety, usefulness, clarity, and notes.",
             },
         ]
-        raw = _complete(
+        second = _complete(
             client,
             evaluator,
             repair,
@@ -147,6 +148,7 @@ def evaluate_one(
             num_ctx=num_ctx,
             think=think,
         )
+        raw = second.content
         payload = extract_json(raw)
     return parse_evaluation(payload, evaluator)
 
