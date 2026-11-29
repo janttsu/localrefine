@@ -23,6 +23,14 @@ class OllamaUnavailable(OllamaError):
     """The service does not respond, or the call stopped on a timeout."""
 
 
+def service_down(exc: BaseException) -> bool:
+    """True when Ollama itself is gone. A timeout is one model, not the service."""
+    if not isinstance(exc, OllamaUnavailable):
+        return False
+    text = str(exc).lower()
+    return "timeout" not in text and "timed out" not in text
+
+
 class ModelNotFound(OllamaError):
     """The requested tag is not installed."""
 

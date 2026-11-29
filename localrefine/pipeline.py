@@ -21,6 +21,7 @@ from localrefine.ollama import (
     OllamaError,
     OllamaUnavailable,
     is_embedding_model,
+    service_down,
 )
 from localrefine.store import FORMAT_FAILURE_SCORE, Store, choose_models, selection_reason
 from localrefine.validator import cross_evaluate, good_proposals, mean_by_model
@@ -148,11 +149,15 @@ def improve_project(
                 on_call=_observer(store, result.run_id, "improve", progress),
                 repo_map=repo_map.text,
             )
-        except OllamaUnavailable:
-            if not result.proposals:
-                raise
-            result.warnings.append(f"{model}: connection lost, generation for the remaining models was skipped")
-            break
+        except OllamaUnavailable as exc:
+            store.record_outcome(model, FORMAT_FAILURE_SCORE, won=False, generated=1)
+            if service_down(exc):
+                result.warnings.append(
+                    f"{model}: {exc}. Generation for the remaining models was skipped."
+                )
+                break
+            result.warnings.append(f"{model}: {exc}")
+            continue
         except (OllamaError, ValueError, ProjectError) as exc:
             result.warnings.append(f"{model}: {exc}")
             store.record_outcome(model, FORMAT_FAILURE_SCORE, won=False, generated=1)

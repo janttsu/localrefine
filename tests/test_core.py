@@ -416,6 +416,106 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(any("self-evaluation" in warning for warning in result.warnings))
             store.close()
 
+    def test_a_timeout_does_not_stop_the_next_model(self) -> None:
+        from localrefine.ollama import OllamaUnavailable, service_down
+
+        self.assertFalse(service_down(OllamaUnavailable("timeout (600 s) at http://127.0.0.1:11434")))
+        self.assertTrue(service_down(OllamaUnavailable("Ollama is not responding at http://127.0.0.1:11434")))
+
+        class TimeoutFirst(ScriptedClient):
+            def __init__(self, replies: list[str], models: list[str]) -> None:
+                super().__init__(replies, models=models)
+                self._sent = False
+
+            def chat(self, model: str, messages: list[dict[str, str]], **kwargs):
+                if not self._sent:
+                    self._sent = True
+                    self.calls.append(model)
+                    raise OllamaUnavailable("timeout (600 s) at http://127.0.0.1:11434")
+                return super().chat(model, messages, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            store = Store(root / "db.sqlite")
+            client = TimeoutFirst(
+                [_proposal_json("Kept"), _eval_json(8, 8, 8, 8)],
+                ["model-a", "model-b"],
+            )
+            result = improve_project(
+                client=client,
+                settings=_settings(root),
+                store=store,
+                project=root,
+                task="fix the sum",
+                models=["model-a", "model-b"],
+            )
+            self.assertEqual(client.calls[0], "model-a")
+            self.assertIn("model-b", client.calls)
+            self.assertEqual([item.model for item in result.proposals], ["model-b"])
+            self.assertTrue(any("timeout" in warning for warning in result.warnings))
+            store.close()
+
+    def test_a_dead_service_skips_the_remaining_models(self) -> None:
+        from localrefine.ollama import OllamaUnavailable
+
+        class Down(ScriptedClient):
+            def chat(self, model: str, messages: list[dict[str, str]], **kwargs):
+                self.calls.append(model)
+                raise OllamaUnavailable("Ollama is not responding at http://127.0.0.1:11434: Connection refused")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            store = Store(root / "db.sqlite")
+            client = Down([], models=["model-a", "model-b"])
+            with self.assertRaises(ProjectError) as caught:
+                improve_project(
+                    client=client,
+                    settings=_settings(root),
+                    store=store,
+                    project=root,
+                    task="fix the sum",
+                    models=["model-a", "model-b"],
+                )
+            self.assertIn("skipped", str(caught.exception))
+            self.assertEqual(client.calls, ["model-a"])
+            store.close()
+
+    def test_one_evaluator_timeout_keeps_the_next_score(self) -> None:
+        from localrefine.ollama import OllamaUnavailable
+        from localrefine.validator import cross_evaluate
+
+        class TimeoutFirst(ScriptedClient):
+            def __init__(self, replies: list[str]) -> None:
+                super().__init__(replies, models=["model-a", "model-b", "model-c"])
+                self._sent = False
+
+            def chat(self, model: str, messages: list[dict[str, str]], **kwargs):
+                if not self._sent:
+                    self._sent = True
+                    self.calls.append(model)
+                    raise OllamaUnavailable("timeout (30 s) at http://127.0.0.1:11434")
+                return super().chat(model, messages, **kwargs)
+
+        proposal = Proposal("p", "model-a", "Fix", "s", "r", "low", "app.py", "diff")
+        client = TimeoutFirst([_eval_json(8, 8, 8, 8)])
+        warnings = cross_evaluate(
+            client,
+            [proposal],
+            ["model-a", "model-b", "model-c"],
+            "fix the sum",
+            [SourceFile("app.py", "old\n", "python")],
+            num_predict=200,
+            num_ctx=1024,
+            think=False,
+            progress=lambda *_args, **_kwargs: None,
+        )
+        self.assertEqual([item.evaluator for item in proposal.evaluations], ["model-c"])
+        self.assertIsNotNone(proposal.score)
+        self.assertTrue(any("timeout" in item for item in warnings))
+        self.assertFalse(any("stopped evaluation" in item for item in warnings))
+
 
 class BenchmarkTests(unittest.TestCase):
     def test_one_task_updates_the_ranking(self) -> None:

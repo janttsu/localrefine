@@ -10,7 +10,14 @@ from dataclasses import dataclass, field
 
 from localrefine.analyzer import SourceFile, generate_proposals
 from localrefine.config import Settings
-from localrefine.ollama import ChatClient, ChatResult, ModelNotFound, OllamaUnavailable, is_embedding_model
+from localrefine.ollama import (
+    ChatClient,
+    ChatResult,
+    ModelNotFound,
+    OllamaUnavailable,
+    is_embedding_model,
+    service_down,
+)
 from localrefine.patches import PatchError, apply_hunks, parse_unified_diff
 from localrefine.store import FORMAT_FAILURE_SCORE, Store
 from localrefine.validator import cross_evaluate, mean_by_model
@@ -203,8 +210,17 @@ def run_benchmark(
                     limit=1,
                     on_call=observe,
                 )
-            except OllamaUnavailable:
-                raise
+            except OllamaUnavailable as exc:
+                if service_down(exc):
+                    raise
+                report.warnings.append(f"{task.id} / {model}: {exc}")
+                store.record_outcome(
+                    model,
+                    FORMAT_FAILURE_SCORE,
+                    won=False,
+                    generated=1,
+                )
+                continue
             except Exception as exc:
                 report.warnings.append(f"{task.id} / {model}: {exc}")
                 store.record_outcome(

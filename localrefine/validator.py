@@ -18,7 +18,7 @@ from localrefine.analyzer import (
     _complete,
     extract_json,
 )
-from localrefine.ollama import CallObserver, ChatClient, OllamaError, OllamaUnavailable
+from localrefine.ollama import CallObserver, ChatClient, OllamaError, OllamaUnavailable, service_down
 
 # Weights: correctness, safety, usefulness, clarity. Sum is 1.
 WEIGHTS = (0.35, 0.25, 0.25, 0.15)
@@ -81,10 +81,13 @@ def cross_evaluate(
                     on_call=on_call,
                 )
             except OllamaUnavailable as exc:
-                # Connection lost. Evaluations already received are kept; no further calls are made.
-                warnings.append(f"Ollama stopped evaluation: {exc}")
-                aborted = True
-                break
+                # A timeout is one model. A dead service stops the rest; scores already received stay.
+                warnings.append(f"{evaluator} did not evaluate proposal {proposal.id}: {exc}")
+                if service_down(exc):
+                    warnings.append(f"Ollama stopped evaluation: {exc}")
+                    aborted = True
+                    break
+                continue
             except (OllamaError, ValueError) as exc:
                 warnings.append(f"{evaluator} did not evaluate proposal {proposal.id}: {exc}")
                 continue
