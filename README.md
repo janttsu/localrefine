@@ -2,8 +2,10 @@
 
 ## Purpose
 
+**The idea is to find the best local model for a task on its own, by having the models judge each other's work.**
+
 - Improve code and prompts with language models that run on your own machine through [Ollama](https://ollama.com/).
-- Let a light model draft and a heavy model review.
+- Let a light model draft and a heavy model review. Several reviewers score the same result, and the one that agrees with the stronger panel is trusted next time.
 - Analyze a project, score every suggestion, and show the best ones first.
 - Score the models, including which reviewer is reliable.
 - Keep working for a long time while you are away.
