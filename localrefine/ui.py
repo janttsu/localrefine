@@ -86,6 +86,8 @@ HandoverPreview TextArea { height: 1fr; }
 #nav { height: auto; background: #1c1612; padding: 0 1; }
 #nav Button { margin: 0 1 0 0; min-width: 12; }
 #nav Button.-active { background: #e0a45a; color: #1c1208; }
+#contexttable { height: 6; }
+#contextnote { height: auto; color: #b6e3a8; }
 #machine { height: auto; max-height: 4; color: #d9c7a3; padding: 0 1; }
 #doctor { height: 1fr; }
 #doctor-summary { height: auto; padding: 0 1; }
@@ -802,8 +804,10 @@ class ProposalScreen(Screen):
         self.query_one("#lead", Static).update(lead)
         table = self.query_one("#proposals", DataTable)
         table.clear()
+        from localrefine.paint import score_mark
+
         for item in visible:
-            score = f"{item.score:.2f}" if item.score is not None else "–"
+            score = score_mark(item.score) if item.score is not None else "–"
             table.add_row(score, item.model, _status(item.status), item.file, item.title, key=item.id)
         self._render_current()
 
@@ -907,6 +911,9 @@ class BenchScreen(Screen):
         yield DataTable(id="history", cursor_type="row", zebra_stripes=True)
         yield Static("Prompt refinement", classes="muted")
         yield DataTable(id="refineboard", cursor_type="row", zebra_stripes=True)
+        yield Static("Context size. A larger window is listed only when the score holds.", classes="muted")
+        yield Static("", id="contextnote")
+        yield DataTable(id="contexttable", cursor_type="row", zebra_stripes=True)
         with Horizontal(classes="actions"):
             yield Button("Run benchmark", id="run", variant="primary")
             yield Button("Back", id="back")
@@ -924,6 +931,8 @@ class BenchScreen(Screen):
         refine_board.add_columns("Time", "Light", "Heavy", "Score", "Gen s", "Eval s", "Choice")
         results = self.query_one("#results", DataTable)
         results.add_columns("Task", "Model", "Score", "Proposals")
+        contexts = self.query_one("#contexttable", DataTable)
+        contexts.add_columns("Family", "Context", "Model", "Score", "tok/s", "Result")
         activity = self.query_one("#activity", DataTable)
         activity.add_columns("Time", "Action", "Model", "Seconds", "Score", "Detail")
         self._load_saved()
@@ -937,10 +946,12 @@ class BenchScreen(Screen):
             store.model_stats(),
             key=lambda item: (item.quality_per_minute is None, -(item.quality_per_minute or 0), -item.ema_score),
         )
+        from localrefine.paint import score_mark
+
         for stat in stats:
             ranks.add_row(
                 stat.model,
-                f"{stat.ema_score:.2f}" if stat.samples else "–",
+                score_mark(stat.ema_score) if stat.samples else "–",
                 str(stat.samples),
                 f"{stat.ema_tps:.0f}" if stat.speed_samples else "–",
                 f"{stat.avg_generate_seconds:.1f}" if stat.generations and stat.generate_seconds else "–",
@@ -981,7 +992,46 @@ class BenchScreen(Screen):
         results = self.query_one("#results", DataTable)
         results.clear()
         for row in store.latest_benchmark_rows():
-            results.add_row(row["task_id"], row["model"], f"{row['score']:.2f}", str(row["proposal_count"]))
+            results.add_row(row["task_id"], row["model"], score_mark(row["score"]), str(row["proposal_count"]))
+        self._load_contexts()
+
+    def _load_contexts(self) -> None:
+        from localrefine.contexts import ContextRow, format_context_table, recommend
+        from localrefine.paint import score_mark
+
+        rows = [
+            ContextRow(
+                family=family,
+                model=model,
+                context_tokens=tokens,
+                ok=ok,
+                score=score,
+                tok_s=tok_s,
+                seconds=seconds,
+            )
+            for family, model, tokens, ok, score, tok_s, seconds in self.forge.store.context_rows()
+        ]
+        table = self.query_one("#contexttable", DataTable)
+        table.clear()
+        for row in rows:
+            table.add_row(
+                row.family,
+                f"{row.context_tokens // 1024}k",
+                row.model,
+                score_mark(row.score) if row.ok else "—",
+                f"{row.tok_s:.0f}" if row.tok_s else "—",
+                "finished" if row.ok else "failed",
+            )
+        notes = []
+        by_family: dict[str, list] = {}
+        for row in rows:
+            by_family.setdefault(row.family, []).append(row)
+        for family in sorted(by_family):
+            notes.append(recommend(by_family[family]))
+        shown = format_context_table(rows)
+        self.query_one("#contextnote", Static).update(notes[0] if notes else "No context comparison yet. Run localrefine contexts.")
+        if shown and not notes:
+            self.query_one("#contextnote", Static).update(shown[0])
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "run":
@@ -1151,6 +1201,7 @@ class ModelsScreen(Screen):
 
     def _paint(self) -> None:
         from localrefine.catalog import filter_cards, sort_cards
+        from localrefine.paint import score_mark
 
         query = ""
         if self.is_mounted:
@@ -1163,7 +1214,7 @@ class ModelsScreen(Screen):
                 card.name,
                 card.version,
                 f"{card.size_gb:.1f}" if card.size_gb else "–",
-                _num(card.score, digits=2),
+                score_mark(card.score) if card.score else "–",
                 f"{card.speed:.0f}" if card.speed else "–",
                 str(card.uses),
                 card.task_types,

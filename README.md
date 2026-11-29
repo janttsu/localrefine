@@ -140,6 +140,10 @@ Accept, reject, or edit a row in the TUI. A code suggestion is written and commi
 
 `localrefine collect --project examples/example-app --task "Find one small bug"` can repeat while you are away (`--passes 0` until you stop it). It never writes the project. `localrefine queue` prints the open list.
 
+### Context size
+
+Tags such as `demo:14b-32k` and `demo:14b-128k` are the same model with different context windows. `localrefine contexts --models demo:14b-32k demo:14b-128k --reviewer demo:32b` runs one fictional task at each window and keeps the result. A finished row is skipped on the next run, so a long comparison can be stopped and continued. The Results screen lists every window and names the one to use: the largest context whose score stays within 0.05 of the best, unless a smaller window is much faster at the same score.
+
 ### Advisors
 
 A heavy model reviews what a light model drafted. When several heavy models score the same fictional result, LocalRefine records how often each one agrees with the panel and how close it is to the known band, for code, prompts, and general notes. Evaluation speed is kept from the existing call log and only breaks ties. A fast reviewer with weak agreement is not chosen over a slower, steadier one. The model screen lists that ranking. **Favorite for review** or **Use as reviewer** overrides it. `localrefine advisors` runs the fictional comparison and does not read a project.

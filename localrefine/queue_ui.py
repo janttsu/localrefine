@@ -64,8 +64,10 @@ class QueueScreen(Screen):
         table = self.query_one("#queuetable", DataTable)
         table.clear()
         for item in items:
+            from localrefine.paint import score_mark
+
             table.add_row(
-                f"{item.score:.2f}",
+                score_mark(item.score),
                 item.kind,
                 f"{item.safety:.2f}",
                 f"{item.impact:.2f}",

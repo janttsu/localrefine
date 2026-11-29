@@ -51,6 +51,8 @@ def run(argv: list[str] | None = None) -> int:
                 return _cmd_bench(args, settings, client, store)
             if command == "advisors":
                 return _cmd_advisors(args, settings, client, store)
+            if command == "contexts":
+                return _cmd_contexts(args, settings, client, store)
             if command == "show":
                 return _cmd_show(args, store)
             if command == "refine":
@@ -110,6 +112,13 @@ def _parser() -> argparse.ArgumentParser:
         help="compare heavy models on the same fictional reviews",
     )
     advisors.add_argument("--models", "-m", nargs="+")
+
+    contexts = sub.add_parser(
+        "contexts",
+        help="compare context sizes of one model family",
+    )
+    contexts.add_argument("--models", "-m", nargs="+", required=True)
+    contexts.add_argument("--reviewer", default="")
 
     show = sub.add_parser("show", help="show the project's latest saved run")
     show.add_argument("--project", "-p", type=Path, required=True)
@@ -533,6 +542,44 @@ def _cmd_advisors(args: argparse.Namespace, settings: Settings, client: OllamaCl
     for warning in warnings:
         print(f"! {warning}", file=sys.stderr)
     print(format_ranking(store.advisor_rows(), store.advisor_speeds()))
+    return 0
+
+
+def _cmd_contexts(args: argparse.Namespace, settings: Settings, client: OllamaClient, store: Store) -> int:
+    """Compare context tags. A finished row is kept, so the run can be repeated."""
+    from localrefine.contexts import ContextRow, format_context_table, run_context_bench
+
+    def progress(message: str, step: int | None = None, total: int | None = None) -> None:
+        print(message, file=sys.stderr)
+
+    warnings = run_context_bench(
+        client,
+        settings,
+        store,
+        list(args.models),
+        reviewer=args.reviewer,
+        progress=progress,
+    )
+    for warning in warnings:
+        print(f"! {warning}", file=sys.stderr)
+    rows = [
+        ContextRow(
+            family=family,
+            model=model,
+            context_tokens=tokens,
+            ok=ok,
+            score=score,
+            tok_s=tok_s,
+            seconds=seconds,
+        )
+        for family, model, tokens, ok, score, tok_s, seconds in store.context_rows()
+    ]
+    chosen = set(args.models)
+    lines = format_context_table([row for row in rows if row.model in chosen])
+    if not lines:
+        print("No context results yet.")
+        return 1 if warnings else 0
+    print("\n".join(lines))
     return 0
 
 

@@ -790,6 +790,19 @@ class Store:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (model, kind)
             );
+            CREATE TABLE IF NOT EXISTS context_runs (
+                id INTEGER PRIMARY KEY,
+                family TEXT NOT NULL,
+                model TEXT NOT NULL,
+                context_tokens INTEGER NOT NULL,
+                task_id TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                score REAL,
+                tok_s REAL NOT NULL,
+                seconds REAL NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS queue_items (
                 id INTEGER PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -1113,6 +1126,78 @@ class Store:
         for model, scores in fallback.items():
             values.setdefault(model, sum(scores) / len(scores))
         return values
+
+    def record_context(
+        self,
+        family: str,
+        model: str,
+        context_tokens: int,
+        task_id: str,
+        *,
+        ok: bool,
+        score: float | None,
+        tok_s: float,
+        seconds: float,
+        detail: str,
+    ) -> None:
+        """Remember one context-size attempt. A later attempt for the same pair replaces it."""
+        now = _now()
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM context_runs WHERE model = ? AND task_id = ?",
+                (model, task_id),
+            )
+            self._db.execute(
+                """
+                INSERT INTO context_runs
+                (family, model, context_tokens, task_id, ok, score, tok_s, seconds, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    family[:120],
+                    model[:120],
+                    int(context_tokens),
+                    task_id[:40],
+                    1 if ok else 0,
+                    score,
+                    float(tok_s),
+                    float(seconds),
+                    detail[:120],
+                    now,
+                ),
+            )
+            self._db.commit()
+
+    def context_done(self, model: str, task_id: str) -> bool:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT ok FROM context_runs WHERE model = ? AND task_id = ? AND ok = 1",
+                (model, task_id),
+            ).fetchone()
+        return row is not None
+
+    def context_rows(self) -> list[tuple]:
+        """family, model, context_tokens, ok, score, tok_s, seconds."""
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT family, model, context_tokens, ok, score, tok_s, seconds
+                FROM context_runs
+                ORDER BY family ASC, context_tokens ASC, model ASC
+                """
+            ).fetchall()
+        return [
+            (
+                str(row["family"]),
+                str(row["model"]),
+                int(row["context_tokens"]),
+                bool(row["ok"]),
+                None if row["score"] is None else float(row["score"]),
+                float(row["tok_s"]),
+                float(row["seconds"]),
+            )
+            for row in rows
+        ]
 
     def advisor_speeds(self) -> dict[str, float]:
         """Mean tokens per second of evaluate calls. Generation speed is not included."""
