@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 from localrefine.analyzer import extract_json
 from localrefine.config import Settings
-from localrefine.ollama import ChatClient, OllamaError, is_embedding_model
+from localrefine.ollama import ChatClient, OllamaError, OllamaUnavailable, is_embedding_model, service_down
 from localrefine.pipeline import CancelToken, plan_roles, resolve_models
 from localrefine.repomap import context_tokens
 from localrefine.store import ModelStat, Store
@@ -147,37 +147,85 @@ def refine_prompt(
     light = chosen_light
     heavy = chosen_heavy
     ctx = context_tokens(settings.num_ctx)
-    progress(f"Refining with {light}")
-    if cancel is not None:
-        cancel.raise_if()
-    drafted = client.chat(
-        light,
-        [{"role": "user", "content": _draft_prompt(text, critique)}],
-        temperature=0.2,
-        num_predict=settings.num_predict,
-        num_ctx=ctx,
-        think=settings.think,
-    )
-    store.record_timing(light, "generate", drafted, run_id=None, label="refine")
+    drafters = [light] if manual_light else _others(light, [*plan.generators, *settings.light_models], installed)
+    drafted = None
+    draft_error: Exception | None = None
+    for name in drafters:
+        progress(f"Refining with {name}")
+        if cancel is not None:
+            cancel.raise_if()
+        try:
+            drafted = client.chat(
+                name,
+                [{"role": "user", "content": _draft_prompt(text, critique)}],
+                temperature=0.2,
+                num_predict=settings.num_predict,
+                num_ctx=ctx,
+                think=settings.think,
+            )
+        except OllamaUnavailable as exc:
+            draft_error = exc
+            reasons.append(f"{name}: {exc}")
+            if service_down(exc) or name == drafters[-1]:
+                break
+            progress(f"{name} failed, trying the next model")
+            continue
+        except (OllamaError, ValueError) as exc:
+            draft_error = exc
+            reasons.append(f"{name}: {exc}")
+            if name == drafters[-1]:
+                break
+            progress(f"{name} failed, trying the next model")
+            continue
+        light = name
+        store.record_timing(light, "generate", drafted, run_id=None, label="refine")
+        break
+    if drafted is None:
+        if draft_error is not None:
+            raise draft_error
+        raise ValueError("no model drafted a prompt")
     refined, changes = _parse_draft(drafted.content, text)
-    progress(f"Evaluating with {heavy}")
-    if cancel is not None:
-        cancel.raise_if()
-    reviewed = client.chat(
-        heavy,
-        [{"role": "user", "content": _review_prompt(text, refined)}],
-        temperature=0.1,
-        num_predict=min(512, settings.num_predict),
-        num_ctx=ctx,
-        think=settings.think,
-    )
-    store.record_timing(heavy, "evaluate", reviewed, run_id=None, label="refine")
-    score, notes = _parse_review(reviewed.content)
+    reviewers = [heavy] if manual_heavy else _others(heavy, [*plan.evaluators, *settings.heavy_models], installed)
+    score: float | None = None
+    notes = ""
+    evaluate_seconds = 0.0
+    for name in reviewers:
+        progress(f"Evaluating with {name}")
+        if cancel is not None:
+            cancel.raise_if()
+        try:
+            reviewed = client.chat(
+                name,
+                [{"role": "user", "content": _review_prompt(text, refined)}],
+                temperature=0.1,
+                num_predict=min(512, settings.num_predict),
+                num_ctx=ctx,
+                think=settings.think,
+            )
+        except OllamaUnavailable as exc:
+            reasons.append(f"{name}: {exc}")
+            notes = f"reviewer failed: {exc}"
+            if service_down(exc) or name == reviewers[-1]:
+                break
+            progress(f"{name} failed, trying the next model")
+            continue
+        except (OllamaError, ValueError) as exc:
+            reasons.append(f"{name}: {exc}")
+            notes = f"reviewer failed: {exc}"
+            if name == reviewers[-1]:
+                break
+            progress(f"{name} failed, trying the next model")
+            continue
+        heavy = name
+        evaluate_seconds = reviewed.wall_seconds
+        store.record_timing(heavy, "evaluate", reviewed, run_id=None, label="refine")
+        score, notes = _parse_review(reviewed.content)
+        break
     run_id = store.start_refine_run(
         light_model=light,
         heavy_model=heavy,
         generate_seconds=drafted.wall_seconds,
-        evaluate_seconds=reviewed.wall_seconds,
+        evaluate_seconds=evaluate_seconds,
         score=score,
     )
     progress(
@@ -197,8 +245,17 @@ def refine_prompt(
         notes=notes,
         reasons=reasons,
         generate_seconds=drafted.wall_seconds,
-        evaluate_seconds=reviewed.wall_seconds,
+        evaluate_seconds=evaluate_seconds,
     )
+
+
+def _others(first: str, extra: list[str], installed: set[str]) -> list[str]:
+    """The chosen model, then other installed names, without duplicates."""
+    names = [first] if first else []
+    for name in extra:
+        if name and name not in names and name in installed:
+            names.append(name)
+    return names
 
 
 def _advisor_choice(store: Store, kind: str) -> dict[str, float]:

@@ -158,7 +158,7 @@ Browsing or choosing a model looks for a larger size of that same model among th
 
 ### Prompt refiner and library
 
-Refining a prompt does not read a project. Accept, reject and retry, edit, copy, or send the result to a local model. An external send leaves the machine only when `[refine] external_base_url` and `external_model` are set, `LOCALREFINE_EXTERNAL_API_KEY` is present, and the TUI has asked first. The prompt body is not stored in the statistics. Saving a template is a separate button.
+Refining a prompt does not read a project. If one model times out, the next configured model is tried. A reviewer failure keeps the draft and leaves the score empty. If Ollama itself stops responding, no further model is called. Accept, reject and retry, edit, copy, or send the result to a local model. An external send leaves the machine only when `[refine] external_base_url` and `external_model` are set, `LOCALREFINE_EXTERNAL_API_KEY` is present, and the TUI has asked first. The prompt body is not stored in the statistics. Saving a template is a separate button.
 
 The library rejects text that looks like a key, token, or password. Each refined prompt is kept locally as v1, v2, v3. One click restores an older version. The prompt text is not written into the score statistics.
 

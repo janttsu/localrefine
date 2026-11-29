@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from localrefine.config import load_settings
-from localrefine.ollama import ChatResult, OllamaError
+from localrefine.ollama import ChatResult, OllamaError, OllamaUnavailable
 from localrefine.refine import prompt_score, refine_prompt, send_external
 from localrefine.store import Store
 
@@ -134,6 +134,71 @@ class RefineTests(unittest.TestCase):
                 )
             self.assertIn("not installed", str(caught.exception))
             self.assertEqual(missing.seen, [])
+            store.close()
+
+    def test_a_timeout_tries_the_next_model_and_a_failed_review_keeps_the_draft(self) -> None:
+        original = "Name one fictional lighthouse."
+        draft = json.dumps(
+            {"prompt": "Name one fictional lighthouse. Reply with the name only.", "changes": "shorter"}
+        )
+        review = json.dumps(
+            {"clarity": 8, "precision": 8, "structure": 7, "focus": 8, "notes": "the request is clear"}
+        )
+
+        class TimeoutFirst(Scripted):
+            def __init__(self, replies: list[str], models: list[str], *, where: str) -> None:
+                super().__init__(replies, models)
+                self.where = where
+                self._failed = False
+
+            def chat(self, model: str, messages: list[dict[str, str]], **kwargs) -> ChatResult:
+                content = messages[-1]["content"]
+                drafting = "Improve the user's prompt" in content
+                if not self._failed and ((self.where == "draft" and drafting) or (self.where == "review" and not drafting)):
+                    self._failed = True
+                    self.seen.append(model)
+                    raise OllamaUnavailable("timeout (30 s) at http://127.0.0.1:11434")
+                return super().chat(model, messages, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            settings = _settings()
+            settings.light_models = ["light-a", "light-b"]
+            settings.heavy_models = ["heavy-a"]
+            settings.explore_rate = 0
+            client = TimeoutFirst([draft, review], ["light-a", "light-b", "heavy-a"], where="draft")
+            result = refine_prompt(client=client, settings=settings, store=store, original=original)
+            self.assertEqual(client.seen[:2], ["light-a", "light-b"])
+            self.assertEqual(result.light_model, "light-b")
+            self.assertIn("lighthouse", result.refined)
+
+            kept = TimeoutFirst([draft], ["light-a", "heavy-a"], where="review")
+            kept_settings = _settings()
+            result = refine_prompt(
+                client=kept,
+                settings=kept_settings,
+                store=store,
+                original=original,
+                light="light-a",
+                heavy="heavy-a",
+            )
+            self.assertEqual(kept.seen, ["light-a", "heavy-a"])
+            self.assertIsNone(result.score)
+            self.assertIn("reviewer failed", result.notes)
+            self.assertIn("lighthouse", result.refined)
+
+            fresh = Store(Path(tmp) / "fresh.sqlite")
+            down = Scripted([draft, review], ["light-a", "light-b", "heavy-a"])
+
+            def refuse(model: str, messages: list[dict[str, str]], **kwargs) -> ChatResult:
+                down.seen.append(model)
+                raise OllamaUnavailable("Ollama is not responding at http://127.0.0.1:11434: Connection refused")
+
+            down.chat = refuse  # type: ignore[method-assign]
+            with self.assertRaises(OllamaUnavailable):
+                refine_prompt(client=down, settings=settings, store=fresh, original=original)
+            self.assertEqual(down.seen, ["light-a"])
+            fresh.close()
             store.close()
 
     def test_external_send_requires_configuration(self) -> None:
