@@ -12,7 +12,7 @@ from textual.widgets import Button, DataTable, Footer, Static
 
 from localrefine.analyzer import scan_project, select_files
 from localrefine.history import restore_revision
-from localrefine.repomap import context_tokens
+from localrefine.repomap import context_tokens, selection_note
 from localrefine.shell import shell_top
 
 
@@ -69,9 +69,12 @@ class FilesScreen(Screen):
         table.clear()
         for rel, tokens, included in self._rows:
             table.add_row("yes" if included else "no", str(tokens), rel, key=rel)
+        from rich.text import Text
+
         budget = context_tokens(self.app.settings.num_ctx)  # type: ignore[attr-defined]
         used = sum(tokens for _rel, tokens, included in self._rows if included)
-        self.query_one("#budget", Static).update(f"Selected {used} / {budget} tokens")
+        line, over = selection_note(used, budget)
+        self.query_one("#budget", Static).update(Text(line, style="#e0a45a" if over else "#b3a89a"))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button = event.button.id

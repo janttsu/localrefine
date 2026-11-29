@@ -109,7 +109,7 @@ That writes `~/.config/localrefine/config.toml`. The same text is in `config.exa
 | Screen | What it does |
 | --- | --- |
 | Projects | Open a known folder. The default names are `example-app`, `demo-service`, and `test-project`. |
-| Task | Explore is read-only. Suggest drafts patches. The file screen shows tokens before the call. |
+| Task | Explore is read-only. Suggest drafts patches. The file screen shows tokens before the call and warns when the selection is larger than the half of the window used for file text. |
 | Refine | A light model rewrites a prompt. A heavy model scores clarity, precision, structure, and focus. |
 | Models | Installed tags with size, score, speed, use counts, task types, and last use. A larger tag can be offered. The download stays optional. |
 | Library | Save, search, favorite, and reuse a generic prompt or routine. |

@@ -36,6 +36,18 @@ def context_tokens(num_ctx: int) -> int:
     return DEFAULT_CONTEXT_TOKENS
 
 
+def selection_note(used_tokens: int, window_tokens: int) -> tuple[str, bool]:
+    """The file-screen line, and whether the selection is over the file budget.
+
+    File bodies use about half the window. The rest is the map and the reply.
+    """
+    line = f"Selected {used_tokens} / {window_tokens} tokens"
+    over = window_tokens > 0 and used_tokens > window_tokens // 2
+    if over:
+        line += ". File text uses about half of that, so some of this is left out."
+    return line, over
+
+
 def context_budget_chars(num_ctx: int) -> int:
     """How many characters fit in the prompt for the given window."""
     tokens = context_tokens(num_ctx)

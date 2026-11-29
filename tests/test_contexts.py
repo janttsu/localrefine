@@ -20,6 +20,7 @@ from localrefine.contexts import (
     recommend,
 )
 from localrefine.paint import result_mark, score_mark, status_mark
+from localrefine.repomap import selection_note
 from localrefine.store import Store
 
 
@@ -46,6 +47,12 @@ class ContextMathTests(unittest.TestCase):
         self.assertEqual(chosen_row([small, large]), large)
         self.assertIsNone(chosen_row([]))
         self.assertEqual(str(result_mark(True, chosen=True)), "use")
+        quiet, over = selection_note(1000, 8192)
+        self.assertFalse(over)
+        self.assertEqual(quiet, "Selected 1000 / 8192 tokens")
+        loud, over = selection_note(5000, 8192)
+        self.assertTrue(over)
+        self.assertIn("left out", loud)
         failed = ContextRow("demo:14b", "demo:14b-128k", 131072, False, None, 0, 0)
         self.assertIn("8k", recommend([fast, failed]))
         mark = score_mark(0.91)
