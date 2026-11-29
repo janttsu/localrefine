@@ -19,7 +19,7 @@ from localrefine.analyzer import (
     scan_project,
     select_files,
 )
-from localrefine.benchmark import builtin_tasks, run_benchmark
+from localrefine.benchmark import behavior_failure, builtin_tasks, run_benchmark
 from localrefine.config import (
     default_config_text,
     host_is_loopback,
@@ -493,6 +493,85 @@ class BenchmarkTests(unittest.TestCase):
             self.assertTrue(any("not usable" in warning for warning in report.warnings))
             author = store.stats_map().get("model-a")
             self.assertTrue(author is None or author.samples == 0)
+            store.close()
+
+    def test_a_behavior_change_cannot_score_as_perfect(self) -> None:
+        task = next(item for item in builtin_tasks() if item.id == "simplify")
+        original = task.files[0][1]
+        wrong = "def price(member, discount, count):\n    return count * 5\n"
+        correct = (
+            "def price(member, discount, count):\n"
+            "    if member and discount:\n"
+            "        return count * 5 * 0.5\n"
+            "    if member:\n"
+            "        return count * 5 * 0.9\n"
+            "    if discount:\n"
+            "        return count * 5 * 0.8\n"
+            "    return count * 5\n"
+        )
+
+        def as_diff(text: str) -> str:
+            return "".join(
+                difflib.unified_diff(
+                    original.splitlines(keepends=True),
+                    text.splitlines(keepends=True),
+                    fromfile="a/price.py",
+                    tofile="b/price.py",
+                )
+            )
+
+        self.assertIn("original prices", behavior_failure(task, as_diff(wrong)) or "")
+        self.assertIsNone(behavior_failure(task, as_diff(correct)))
+        sql = next(item for item in builtin_tasks() if item.id == "sql-injection")
+        sql_old = sql.files[0][1]
+        bare = 'def fetch_user(db, name):\n    return db.execute("SELECT * FROM users WHERE name = ?", name)\n'
+        sql_diff = "".join(
+            difflib.unified_diff(
+                sql_old.splitlines(keepends=True),
+                bare.splitlines(keepends=True),
+                fromfile="a/users.py",
+                tofile="b/users.py",
+            )
+        )
+        self.assertIn("parameter", behavior_failure(sql, sql_diff) or "")
+
+        def wrapped(title: str, patch: str) -> str:
+            return json.dumps(
+                {
+                    "proposals": [
+                        {
+                            "title": title,
+                            "summary": "small fix",
+                            "rationale": "because",
+                            "risk": "low",
+                            "file": "price.py",
+                            "patch": patch,
+                        }
+                    ]
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            client = ScriptedClient(
+                [
+                    wrapped("Wrong", as_diff(wrong)),
+                    wrapped("Right", as_diff(correct)),
+                    _eval_json(10, 10, 10, 10),
+                    _eval_json(10, 10, 10, 10),
+                ]
+            )
+            report = run_benchmark(
+                client,
+                _settings(Path(tmp)),
+                store,
+                models=["model-a", "model-b"],
+                tasks=[task],
+            )
+            scores = {row.model: row.score for row in report.rows}
+            self.assertLessEqual(scores["model-a"], 0.40)
+            self.assertGreater(scores["model-b"], 0.9)
+            self.assertTrue(any("original prices" in warning for warning in report.warnings))
             store.close()
 
     def test_a_markdown_diff_is_recovered_and_an_empty_list_is_not_a_failure(self) -> None:

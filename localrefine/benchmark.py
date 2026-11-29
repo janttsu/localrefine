@@ -11,8 +11,12 @@ from dataclasses import dataclass, field
 from localrefine.analyzer import SourceFile, generate_proposals
 from localrefine.config import Settings
 from localrefine.ollama import ChatClient, ChatResult, ModelNotFound, OllamaUnavailable, is_embedding_model
+from localrefine.patches import PatchError, apply_hunks, parse_unified_diff
 from localrefine.store import FORMAT_FAILURE_SCORE, Store
 from localrefine.validator import cross_evaluate, mean_by_model
+
+# A wrong result must stay under the default show threshold of 0.65.
+BEHAVIOR_CAP = 0.40
 
 
 @dataclass
@@ -237,6 +241,7 @@ def run_benchmark(
             on_call=observe,
         )
         report.warnings.extend(warnings)
+        report.warnings.extend(_cap_failed_behavior(task, proposals))
         from localrefine.advisors import note_evaluations
 
         for proposal in proposals:
@@ -277,6 +282,139 @@ def run_benchmark(
         store.snapshot_efficiency(report.run_id, task.id, scores, kind="bench")
     progress("Benchmark finished", step=len(suite) * len(chosen), total=len(suite) * len(chosen))
     return report
+
+
+def behavior_failure(task: BenchTask, patch: str) -> str | None:
+    """Reason the patched fictional file is wrong, or None when it still matches the task.
+
+    A diff that targets another path, or that does not apply, is left to the evaluator.
+    Only these built-in files are executed, and only with a tiny set of builtins.
+    """
+    originals = dict(task.files)
+    try:
+        files = parse_unified_diff(patch)
+    except PatchError:
+        return None
+    if len(files) != 1 or files[0].new_path not in originals:
+        return None
+    try:
+        updated = apply_hunks(originals[files[0].new_path], files[0].hunks)
+    except PatchError:
+        return None
+    checker = _BEHAVIOR_CHECKS.get(task.id)
+    if checker is None:
+        return None
+    return checker(updated)
+
+
+def _cap_failed_behavior(task: BenchTask, proposals: list) -> list[str]:
+    notes: list[str] = []
+    for proposal in proposals:
+        reason = behavior_failure(task, proposal.patch)
+        if not reason:
+            continue
+        if proposal.score is None or proposal.score > BEHAVIOR_CAP:
+            proposal.score = BEHAVIOR_CAP
+        proposal.decision = reason
+        notes.append(f"{task.id} / {proposal.model}: {reason}. Score capped at {BEHAVIOR_CAP:.2f}.")
+    return notes
+
+
+_SAFE_BUILTINS = {
+    "len": len,
+    "range": range,
+    "sum": sum,
+    "ZeroDivisionError": ZeroDivisionError,
+}
+
+
+def _load_function(source: str, name: str):
+    if "import " in source or "__" in source:
+        return None
+    namespace: dict = {"__builtins__": _SAFE_BUILTINS}
+    try:
+        exec(source, namespace, namespace)
+    except Exception:
+        return None
+    fn = namespace.get(name)
+    return fn if callable(fn) else None
+
+
+def _check_average(source: str) -> str | None:
+    fn = _load_function(source, "average")
+    if fn is None:
+        return "average() could not be checked"
+    try:
+        empty, one, many = fn([]), fn([4]), fn([1, 2, 3])
+    except Exception as exc:
+        return f"average() raised {type(exc).__name__}"
+    if empty != 0.0 or one != 4 or many != 2:
+        return "average() still returns the wrong value"
+    return None
+
+
+def _check_sql(source: str) -> str | None:
+    if "f\"" in source or "f'" in source or ".format(" in source or "{name}" in source:
+        return "fetch_user still builds SQL from the name"
+    if "?" not in source and "%s" not in source:
+        return "fetch_user has no query placeholder"
+    if "(name" not in source and "[name" not in source:
+        return "fetch_user does not pass the name as a parameter"
+    return None
+
+
+def _price_of(member: bool, discount: bool, count: int) -> float:
+    if member and discount:
+        return count * 5 * 0.5
+    if member:
+        return count * 5 * 0.9
+    if discount:
+        return count * 5 * 0.8
+    return float(count * 5)
+
+
+def _check_price(source: str) -> str | None:
+    fn = _load_function(source, "price")
+    if fn is None:
+        return "price() could not be checked"
+    for member in (False, True):
+        for discount in (False, True):
+            for count in (0, 2, 3):
+                try:
+                    got = fn(member, discount, count)
+                except Exception as exc:
+                    return f"price() raised {type(exc).__name__}"
+                if got != _price_of(member, discount, count):
+                    return "price() does not keep the original prices"
+    return None
+
+
+def _check_divide(source: str) -> str | None:
+    fn = _load_function(source, "divide")
+    if fn is None:
+        return "divide() could not be checked"
+    if "zerodivisionerror" not in (getattr(fn, "__doc__", None) or "").lower():
+        return "divide() is missing the ZeroDivisionError docstring"
+    try:
+        if fn(6, 3) != 2:
+            return "divide() no longer returns the quotient"
+    except Exception as exc:
+        return f"divide() raised {type(exc).__name__}"
+    try:
+        fn(1, 0)
+    except ZeroDivisionError:
+        return None
+    except Exception as exc:
+        return f"divide() raised {type(exc).__name__} instead of ZeroDivisionError"
+    return "divide() no longer raises ZeroDivisionError"
+
+
+_BEHAVIOR_CHECKS = {
+    "off-by-one": _check_average,
+    "sql-injection": _check_sql,
+    "simplify": _check_price,
+    "docstring": _check_divide,
+}
 
 
 def select_benchmark_models(client: ChatClient, settings: Settings) -> list[str]:
